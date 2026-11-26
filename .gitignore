@@ -1,5 +1,20 @@
 *.class
 *.log
 
-# virtual machine crash logs, see http://www.java.com/en/download/help/error_hotspot.xml
+# Virtual machine crash logs
 hs_err_pid*
+
+# sbt / Scala build artifacts
+target/
+project/target/
+project/project/
+.bsp/
+.bloop/
+.metals/
+.scala-build/
+
+# IDEs & editors
+.idea/
+*.iml
+.vscode/
+.DS_Store
