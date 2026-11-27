@@ -42,6 +42,9 @@ object DnsClient:
    /** Creates a client with default settings (Cloudflare + Google, 3s timeout, automatic TCP fallback). */
    def default(): DnsClient = apply(DnsClientConfig.default)
 
+   /** Creates a client configured from the system `/etc/resolv.conf` (with fallback to [[default]]). */
+   def fromSystem(): DnsClient = apply(DnsClientConfig.fromSystem())
+
    /** Creates a client configured with the given [[DnsClientConfig]]. */
    def apply(config: DnsClientConfig): DnsClient = new LiveDnsClient(config)
 
@@ -53,9 +56,48 @@ object DnsClient:
    def inMemory(records: Map[DomainName, Vector[ResourceRecord[RecordData]]]): DnsClient = new InMemoryDnsClient(records)
 
    final private class LiveDnsClient(config: DnsClientConfig) extends DnsClient:
-      private val rng = new SecureRandom()
+      private val rng        = new SecureRandom()
+      private val resolvConf = ResolvConf(searchDomains = config.searchDomains, ndots = config.ndots)
 
       def resolve[A <: RecordData](
+          domain: DomainName,
+          recordType: RecordType[A]
+      ): Either[DnsError, Vector[ResourceRecord[A]]] = resolveCandidates(domain, resolvConf.candidates(domain), recordType)
+
+      @targetName("resolveString")
+      override def resolve[A <: RecordData](
+          domain: String,
+          recordType: RecordType[A]
+      ): Either[DnsError, Vector[ResourceRecord[A]]] =
+        for
+           base       <- DomainName.fromString(domain)
+           candidates <- resolvConf.candidates(domain)
+           records    <- resolveCandidates(base, candidates, recordType)
+        yield records
+
+      private def resolveCandidates[A <: RecordData](
+          original: DomainName,
+          candidates: Vector[DomainName],
+          recordType: RecordType[A]
+      ): Either[DnsError, Vector[ResourceRecord[A]]] =
+         @tailrec
+         def loop(
+             remaining: List[DomainName],
+             sawNoData: Boolean
+         ): Either[DnsError, Vector[ResourceRecord[A]]] = remaining match
+            case Nil =>
+              if sawNoData then Right(Vector.empty)
+              else Left(DnsError.NxDomain(original))
+            case candidate :: rest =>
+              resolveSingle(candidate, recordType) match
+                 case Right(records) if records.nonEmpty => Right(records)
+                 case Right(_)                           => loop(rest, sawNoData = true)
+                 case Left(_: DnsError.NxDomain)         => loop(rest, sawNoData)
+                 case Left(err)                          => Left(err)
+
+         loop(candidates.toList, sawNoData = false)
+
+      private def resolveSingle[A <: RecordData](
           domain: DomainName,
           recordType: RecordType[A]
       ): Either[DnsError, Vector[ResourceRecord[A]]] =

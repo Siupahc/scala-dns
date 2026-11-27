@@ -182,3 +182,52 @@ class DnsClientSuite extends FunSuite:
       finally
          serverSocket.close()
          serverThread.join(2000)
+
+   test("DnsClientConfig.fromSystem loads a resolv.conf file and falls back when missing"):
+      val tmp = java.nio.file.Files.createTempFile("resolv", ".conf")
+      try
+         java.nio.file.Files.writeString(
+           tmp,
+           """nameserver 10.96.0.10
+             |search default.svc.cluster.local
+             |options ndots:5 timeout:2 attempts:3
+             |""".stripMargin
+         )
+         val loaded = DnsClientConfig.fromSystem(tmp)
+         assertEquals(loaded.servers, Vector(DnsServer.udp("10.96.0.10")))
+         assertEquals(loaded.searchDomains, Vector(domain"default.svc.cluster.local"))
+         assertEquals(loaded.ndots, 5)
+         assertEquals(loaded.timeout, 2.seconds)
+         assertEquals(loaded.retries, 2)
+      finally java.nio.file.Files.deleteIfExists(tmp)
+
+      val missing = DnsClientConfig.fromSystem(java.nio.file.Path.of("non-existent-resolv-conf-file"))
+      assertEquals(missing, DnsClientConfig.default)
+
+   test("resolves short name using searchDomains and ndots over UDP"):
+      val serverSocket = new DatagramSocket(0, InetAddress.getLoopbackAddress)
+      val serverThread = new Thread(() =>
+        try
+           val buf = new Array[Byte](512)
+           val pkt = new DatagramPacket(buf, buf.length)
+           serverSocket.receive(pkt)
+           val req = DnsCodec.decode(java.util.Arrays.copyOf(buf, pkt.getLength)).toOption.get
+           if req.questions.head.name == domain"orders.default.svc.cluster.local" then
+              val respData = buildAResponse(req.header.id, Array[Byte](10, 42, 0, 7))
+              serverSocket.send(new DatagramPacket(respData, respData.length, pkt.getAddress, pkt.getPort))
+        catch case _: Exception => ())
+      serverThread.start()
+
+      try
+         val config = DnsClientConfig(
+           servers = Vector(DnsServer.udp("127.0.0.1", serverSocket.getLocalPort)),
+           searchDomains = Vector(domain"default.svc.cluster.local"),
+           ndots = 5,
+           timeout = 2.seconds
+         )
+         val client = DnsClient(config)
+         val res    = client.resolve("orders", RecordType.A)
+         assertEquals(res.map(_.map(_.data.address.getHostAddress)), Right(Vector("10.42.0.7")))
+      finally
+         serverSocket.close()
+         serverThread.join(2000)
