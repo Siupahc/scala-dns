@@ -1,4 +1,6 @@
 # scala-dns
+[![CI](https://github.com/Siupahc/scala-dns/actions/workflows/ci.yml/badge.svg)](https://github.com/Siupahc/scala-dns/actions/workflows/ci.yml)
+[![Maven Central](https://img.shields.io/maven-central/v/ch.siupahc/scala-dns-core_3)](https://central.sonatype.com/artifact/ch.siupahc/scala-dns-core_3)
 
 A Scala 3 DNS library built on a zero-dependency core, with separate clients for standard Scala and ZIO.
 
@@ -15,9 +17,9 @@ Requires **Scala 3.3+** and **Java 17+**.
 ## Installation
 
 ```scala
-libraryDependencies += "ch.siupahc" %% "scala-dns-core" % "<version>"
-libraryDependencies += "ch.siupahc" %% "scala-dns-sync" % "<version>"
-libraryDependencies += "ch.siupahc" %% "scala-dns-zio"  % "<version>"
+libraryDependencies += "ch.siupahc" %% "scala-dns-core" % "0.1.0"
+libraryDependencies += "ch.siupahc" %% "scala-dns-sync" % "0.1.0"
+libraryDependencies += "ch.siupahc" %% "scala-dns-zio"  % "0.1.0"
 ```
 
 ## Usage
