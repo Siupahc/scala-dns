@@ -1,6 +1,5 @@
 package dns
 
-import scala.annotation.targetName
 import scala.concurrent.duration.*
 
 /** Parsed representation of a POSIX `/etc/resolv.conf` file (`resolv.conf(5)`). */
@@ -11,32 +10,22 @@ final case class ResolvConf(
     timeout: FiniteDuration = ResolvConf.DefaultTimeout,
     attempts: Int = ResolvConf.DefaultAttempts
 ):
-   /** Generates the ordered list of candidate [[DomainName]]s to query for a raw input name, applying `ndots` and `searchDomains` rules from
-     * `resolv.conf(5)`.
+   /** Generates the ordered, deduplicated list of candidate [[DomainName]]s to query for a raw input name, applying `ndots` and `searchDomains` rules
+     * from `resolv.conf(5)`.
      *
      *   - An explicit FQDN ending with `.` (or `"."` itself) is never combined with `searchDomains`.
      *   - If the name has at least `ndots` dots, it is tried as-is first, then with each search domain appended.
      *   - Otherwise, each search domain is tried first, followed by the name as-is.
      */
-   @targetName("candidatesString")
    def candidates(rawName: String): Either[DnsError.InvalidDomainName, Vector[DomainName]] = DomainName
      .fromString(rawName)
      .map: base =>
         if base.isRoot || rawName.endsWith(".") || searchDomains.isEmpty then Vector(base)
         else
            val dotCount = rawName.count(_ == '.')
-           val expanded = searchDomains.flatMap(suffix => DomainName.fromString(s"${base.value}.${suffix.value}").toOption)
-           if dotCount >= ndots then base +: expanded
-           else expanded :+ base
-
-   /** Generates candidate [[DomainName]]s for an already-validated [[DomainName]]. */
-   def candidates(domain: DomainName): Vector[DomainName] =
-     if domain.isRoot || searchDomains.isEmpty then Vector(domain)
-     else
-        val dotCount = domain.value.count(_ == '.')
-        val expanded = searchDomains.flatMap(suffix => DomainName.fromString(s"${domain.value}.${suffix.value}").toOption)
-        if dotCount >= ndots then domain +: expanded
-        else expanded :+ domain
+           val expanded = searchDomains.flatMap(suffix => base.append(suffix).toOption)
+           val ordered  = if dotCount >= ndots then base +: expanded else expanded :+ base
+           ordered.distinct
 
 object ResolvConf:
    val DefaultNdots: Int              = 1

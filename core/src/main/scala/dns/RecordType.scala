@@ -23,10 +23,12 @@ object RecordType:
       val code: Int = 28
    case object SRV extends RecordType[RecordData.SRV]:
       val code: Int = 33
+   case object OPT extends RecordType[RecordData.OPT]:
+      val code: Int = 41
 
-   final case class Unknown(code: Int) extends RecordType[RecordData.Unknown]
+   final case class Unknown private[dns] (code: Int) extends RecordType[RecordData.Unknown]
 
-   def fromCode(code: Int): RecordType[? <: RecordData] = code match
+   def fromCode(code: Int): RecordType[? <: RecordData] = (code & 0xffff) match
       case 1  => A
       case 2  => NS
       case 5  => CNAME
@@ -36,4 +38,5 @@ object RecordType:
       case 16 => TXT
       case 28 => AAAA
       case 33 => SRV
+      case 41 => OPT
       case c  => Unknown(c)

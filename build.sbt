@@ -19,10 +19,13 @@ inThisBuild(
     scmInfo := Some(
       ScmInfo(
         url("https://github.com/Siupahc/scala-dns"),
-        "scm:git@github.com:Siupahc/scala-dns.git"
+        "scm:git:git@github.com:Siupahc/scala-dns.git"
       )
     ),
+    versionScheme := Some("early-semver"),
     scalacOptions ++= Seq(
+      "-release",
+      "17",
       "-deprecation",
       "-feature",
       "-unchecked",

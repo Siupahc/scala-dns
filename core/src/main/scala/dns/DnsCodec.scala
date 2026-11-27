@@ -7,22 +7,39 @@ import java.util.concurrent.TimeUnit
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
-/** Pure binary encoder and decoder for DNS messages according to RFC 1035 §4.1 and §4.2.2. */
+/** Pure binary encoder and decoder for DNS messages according to RFC 1035 §4.1, §4.2.2, and RFC 6891 (EDNS0 OPT).
+  */
 object DnsCodec:
+   private val EdnsOptTypeCode: Int    = 41
+   private val MaxCompressionHops: Int = 128
 
    /** Encodes a [[DnsQuery]] into wire-format DNS bytes (network byte order / big-endian). */
    def encode(query: DnsQuery): Array[Byte] =
-      val out    = new ByteArrayOutputStream(64)
-      val header = DnsHeader.query(
-        id = query.id.getOrElse(0),
-        recursionDesired = query.recursionDesired,
-        qdCount = 1
-      )
+      val out         = new ByteArrayOutputStream(64)
+      val ednsPayload = query.ednsPayloadSize.filter(_ > 512).map(_.min(0xffff))
+      val header      = DnsHeader
+        .query(
+          id = query.id.getOrElse(0),
+          recursionDesired = query.recursionDesired,
+          qdCount = 1
+        )
+        .copy(arCount = if ednsPayload.isDefined then 1 else 0)
       writeHeader(out, header)
       writeDomainName(out, query.question.name)
       writeU16(out, query.question.recordType.code)
       writeU16(out, query.question.dnsClass.code)
+      ednsPayload.foreach(writeEdnsOpt(out, _))
       out.toByteArray
+
+   /** Decodes only the 12-byte header and question section (used to validate transaction ID, question, and `TC` truncation flag before decoding
+     * potentially truncated RR sections).
+     */
+   def decodeHeaderAndQuestions(bytes: Array[Byte]): Either[DnsError, (DnsHeader, Vector[DnsQuestion])] =
+     for
+        header   <- readHeader(bytes)
+        qsResult <- readQuestions(bytes, DnsHeader.SizeBytes, header.qdCount)
+        (questions, _) = qsResult
+     yield (header, questions)
 
    /** Decodes a wire-format DNS message into a [[DnsResponse]]. */
    def decode(bytes: Array[Byte]): Either[DnsError, DnsResponse] =
@@ -83,10 +100,20 @@ object DnsCodec:
 
    private def writeDomainName(out: ByteArrayOutputStream, name: DomainName): Unit =
       for label <- name.labels do
-         val raw = label.getBytes(StandardCharsets.US_ASCII)
+         val raw = label.getBytes(StandardCharsets.ISO_8859_1)
          out.write(raw.length & 0xff)
          out.write(raw, 0, raw.length)
       out.write(0) // terminating root label
+
+   /** Emits an 11-octet RFC 6891 EDNS0 OPT pseudo-record (version 0, no options). */
+   private def writeEdnsOpt(out: ByteArrayOutputStream, udpPayloadSize: Int): Unit =
+      out.write(0) // NAME = root (".")
+      writeU16(out, EdnsOptTypeCode)
+      writeU16(out, udpPayloadSize)
+      out.write(0)     // extended RCODE
+      out.write(0)     // EDNS version 0
+      writeU16(out, 0) // flags (DO=0, Z=0)
+      writeU16(out, 0) // RDLENGTH = 0
 
    private def writeU16(out: ByteArrayOutputStream, value: Int): Unit =
       out.write((value >>> 8) & 0xff)
@@ -165,22 +192,40 @@ object DnsCodec:
         (name, afterName) = nameResult
         _ <- requireBytes(bytes, afterName, 10)
         typeCode    = readU16Unsafe(bytes, afterName)
-        dnsClass    = DnsClass.fromCode(readU16Unsafe(bytes, afterName + 2))
-        ttlSeconds  = readU32Unsafe(bytes, afterName + 4)
+        rawClass    = readU16Unsafe(bytes, afterName + 2)
+        rawTtl      = readU32Unsafe(bytes, afterName + 4)
         rdLength    = readU16Unsafe(bytes, afterName + 8)
         rdataOffset = afterName + 10
-        _    <- requireBytes(bytes, rdataOffset, rdLength)
-        data <- readRecordData(bytes, typeCode, rdataOffset, rdLength)
-     yield
-        val rr = ResourceRecord(
-          name = name,
-          dnsClass = dnsClass,
-          ttl = FiniteDuration(ttlSeconds, TimeUnit.SECONDS),
-          data = data
-        )
-        (rr, rdataOffset + rdLength)
+        _  <- requireBytes(bytes, rdataOffset, rdLength)
+        rr <-
+          if typeCode == EdnsOptTypeCode then
+             // RFC 6891 §6.1.2: OPT pseudo-record repurposes CLASS as UDP payload size and TTL as flags/ext-RCODE
+             val rawOpts = java.util.Arrays.copyOfRange(bytes, rdataOffset, rdataOffset + rdLength).toVector
+             val opt     = RecordData.OPT(
+               udpPayloadSize = rawClass,
+               extendedRCode = ((rawTtl >>> 24) & 0xffL).toInt,
+               version = ((rawTtl >>> 16) & 0xffL).toInt,
+               dnssecOk = ((rawTtl >>> 15) & 0x01L) == 1L,
+               rawOptions = rawOpts
+             )
+             Right(ResourceRecord(name, DnsClass.fromCode(rawClass), FiniteDuration(0L, TimeUnit.SECONDS), opt))
+          else
+             val dnsClass = DnsClass.fromCode(rawClass)
+             // RFC 2181 §8: TTL with MSB set must be treated as 0
+             val ttlSeconds = if (rawTtl & 0x80000000L) != 0L then 0L else rawTtl
+             readRecordData(bytes, typeCode, dnsClass, rdataOffset, rdLength).map: data =>
+                ResourceRecord(
+                  name = name,
+                  dnsClass = dnsClass,
+                  ttl = FiniteDuration(ttlSeconds, TimeUnit.SECONDS),
+                  data = data
+                )
+     yield (rr, rdataOffset + rdLength)
 
-   /** Decodes a domain name with RFC 1035 §4.1.4 pointer compression and loop protection. */
+   /** Decodes a domain name with RFC 1035 §4.1.4 pointer compression.
+     *
+     * Enforces strictly backward pointers (`target < pos`) and a maximum hop count to prevent both infinite loops and quadratic CPU DoS attacks.
+     */
    private def readDomainName(
        bytes: Array[Byte],
        startOffset: Int
@@ -189,7 +234,7 @@ object DnsCodec:
       def loop(
           pos: Int,
           nextOffset: Option[Int],
-          visited: Set[Int],
+          hops: Int,
           wireLen: Int,
           acc: Vector[String]
       ): Either[DnsError, (DomainName, Int)] =
@@ -198,19 +243,20 @@ object DnsCodec:
            val len = bytes(pos) & 0xff
            if len == 0 then
               val resumeAt = nextOffset.getOrElse(pos + 1)
-              DomainName.fromLabels(acc).map(name => (name, resumeAt))
+              DomainName.fromWireLabels(acc).map(name => (name, resumeAt))
            else if (len & 0xc0) == 0xc0 then
-              // Compression pointer (RFC 1035 §4.1.4)
+              // Compression pointer (RFC 1035 §4.1.4): must point to a prior offset
               if pos + 1 >= bytes.length then Left(DnsError.UnexpectedEof(pos, 2, bytes.length - pos))
               else
                  val target = ((len & 0x3f) << 8) | (bytes(pos + 1) & 0xff)
                  if target >= bytes.length then Left(DnsError.InvalidPointer(pos, target))
-                 else if visited.contains(pos) || visited.contains(target) || target == pos then Left(DnsError.CompressionLoop(target))
+                 else if target == pos || hops >= MaxCompressionHops then Left(DnsError.CompressionLoop(target))
+                 else if target > pos then Left(DnsError.InvalidPointer(pos, target))
                  else
                     loop(
                       pos = target,
                       nextOffset = nextOffset.orElse(Some(pos + 2)),
-                      visited = visited + pos,
+                      hops = hops + 1,
                       wireLen = wireLen,
                       acc = acc
                     )
@@ -225,20 +271,21 @@ object DnsCodec:
                    )
                  )
               else
-                 val label = new String(bytes, pos + 1, len, StandardCharsets.US_ASCII)
-                 loop(pos + 1 + len, nextOffset, visited, newWireLen, acc :+ label)
+                 val label = new String(bytes, pos + 1, len, StandardCharsets.ISO_8859_1)
+                 loop(pos + 1 + len, nextOffset, hops, newWireLen, acc :+ label)
 
-      loop(pos = startOffset, nextOffset = None, visited = Set.empty, wireLen = 1, acc = Vector.empty)
+      loop(pos = startOffset, nextOffset = None, hops = 0, wireLen = 1, acc = Vector.empty)
 
    private def readRecordData(
        bytes: Array[Byte],
        typeCode: Int,
+       dnsClass: DnsClass,
        offset: Int,
        rdLength: Int
    ): Either[DnsError, RecordData] =
       val rdEnd = offset + rdLength
       RecordType.fromCode(typeCode) match
-         case RecordType.A =>
+         case RecordType.A if dnsClass == DnsClass.IN =>
            if rdLength != 4 then Left(DnsError.MalformedPacket(s"A record RDLENGTH must be 4, got $rdLength"))
            else
               val addr = InetAddress
@@ -246,12 +293,11 @@ object DnsCodec:
                 .asInstanceOf[Inet4Address]
               Right(RecordData.A(addr))
 
-         case RecordType.AAAA =>
+         case RecordType.AAAA if dnsClass == DnsClass.IN =>
            if rdLength != 16 then Left(DnsError.MalformedPacket(s"AAAA record RDLENGTH must be 16, got $rdLength"))
            else
-              val addr = InetAddress
-                .getByAddress(java.util.Arrays.copyOfRange(bytes, offset, rdEnd))
-                .asInstanceOf[Inet6Address]
+              val raw  = java.util.Arrays.copyOfRange(bytes, offset, rdEnd)
+              val addr = Inet6Address.getByAddress(null, raw, -1)
               Right(RecordData.AAAA(addr))
 
          case RecordType.NS =>
@@ -306,9 +352,9 @@ object DnsCodec:
                 RecordData.SRV(priority, weight, port, _)
               )
 
-         case RecordType.Unknown(code) =>
+         case _ =>
            val raw = java.util.Arrays.copyOfRange(bytes, offset, rdEnd).toVector
-           Right(RecordData.Unknown(code, raw))
+           Right(RecordData.Unknown(typeCode, raw))
 
    private def readExactName(
        bytes: Array[Byte],

@@ -12,20 +12,27 @@ import scala.concurrent.duration.*
   *   - Low-level dig-style full message inspection via [[send]]
   */
 trait DnsClient:
-   /** Resolves records of the given [[RecordType]] for a validated [[DomainName]]. */
+   /** Resolves records of the given [[RecordType]] for an absolute [[DomainName]] (never applies `searchDomains`).
+     */
    def resolve[A <: RecordData](
        domain: DomainName,
        recordType: RecordType[A]
    ): Either[DnsError, Vector[ResourceRecord[A]]]
 
-   /** Resolves records of the given [[RecordType]] from a raw domain string. */
+   /** Resolves records of the given [[RecordType]] from a raw domain string, applying configured `searchDomains` and `ndots` rules unless the string
+     * ends with `.`.
+     */
    @targetName("resolveString")
    def resolve[A <: RecordData](
        domain: String,
        recordType: RecordType[A]
    ): Either[DnsError, Vector[ResourceRecord[A]]] = DomainName.fromString(domain).flatMap(resolve(_, recordType))
 
-   /** Sends a [[DnsQuery]] using the client's configured servers, retries, and TCP fallback. */
+   /** Sends a [[DnsQuery]] using the client's configured servers, retries, and TCP fallback.
+     *
+     * Fails over across servers on `SERVFAIL`/`REFUSED`/`NOTIMP`/`FORMERR`, preserving and returning the last raw [[DnsResponse]] received if all
+     * servers reply with an error RCODE.
+     */
    def send(query: DnsQuery): Either[DnsError, DnsResponse]
 
    /** Sends a [[DnsQuery]] directly to a specific [[DnsServer]] using the client's default timeout. */
@@ -39,7 +46,7 @@ trait DnsClient:
    ): Either[DnsError, DnsResponse]
 
 object DnsClient:
-   /** Creates a client with default settings (Cloudflare + Google, 3s timeout, automatic TCP fallback). */
+   /** Creates a client with default settings (Cloudflare + Google, 3s timeout, EDNS0 + TCP fallback). */
    def default(): DnsClient = apply(DnsClientConfig.default)
 
    /** Creates a client configured from the system `/etc/resolv.conf` (with fallback to [[default]]). */
@@ -56,13 +63,14 @@ object DnsClient:
    def inMemory(records: Map[DomainName, Vector[ResourceRecord[RecordData]]]): DnsClient = new InMemoryDnsClient(records)
 
    final private class LiveDnsClient(config: DnsClientConfig) extends DnsClient:
-      private val rng        = new SecureRandom()
-      private val resolvConf = ResolvConf(searchDomains = config.searchDomains, ndots = config.ndots)
+      private val rng         = new SecureRandom()
+      private val resolvConf  = ResolvConf(searchDomains = config.searchDomains, ndots = config.ndots)
+      private val ednsPayload = Option.when(config.maxUdpPayloadSize > 512)(config.maxUdpPayloadSize)
 
       def resolve[A <: RecordData](
           domain: DomainName,
           recordType: RecordType[A]
-      ): Either[DnsError, Vector[ResourceRecord[A]]] = resolveCandidates(domain, resolvConf.candidates(domain), recordType)
+      ): Either[DnsError, Vector[ResourceRecord[A]]] = resolveSingle(domain, recordType)
 
       @targetName("resolveString")
       override def resolve[A <: RecordData](
@@ -83,36 +91,39 @@ object DnsClient:
          @tailrec
          def loop(
              remaining: List[DomainName],
-             sawNoData: Boolean
+             sawNoData: Boolean,
+             lastTransientError: Option[DnsError]
          ): Either[DnsError, Vector[ResourceRecord[A]]] = remaining match
             case Nil =>
               if sawNoData then Right(Vector.empty)
-              else Left(DnsError.NxDomain(original))
+              else Left(lastTransientError.getOrElse(DnsError.NxDomain(original)))
             case candidate :: rest =>
               resolveSingle(candidate, recordType) match
                  case Right(records) if records.nonEmpty => Right(records)
-                 case Right(_)                           => loop(rest, sawNoData = true)
-                 case Left(_: DnsError.NxDomain)         => loop(rest, sawNoData)
+                 case Right(_)                           => loop(rest, sawNoData = true, lastTransientError)
+                 case Left(_: DnsError.NxDomain)         => loop(rest, sawNoData, lastTransientError)
+                 case Left(err: DnsError.ServFail)       => loop(rest, sawNoData, Some(err))
                  case Left(err)                          => Left(err)
 
-         loop(candidates.toList, sawNoData = false)
+         loop(candidates.toList, sawNoData = false, lastTransientError = None)
 
       private def resolveSingle[A <: RecordData](
           domain: DomainName,
           recordType: RecordType[A]
       ): Either[DnsError, Vector[ResourceRecord[A]]] =
-         val query = DnsQuery(domain = domain, recordType = recordType)
+         val query = DnsQuery(domain = domain, recordType = recordType, ednsPayloadSize = ednsPayload)
          send(query).flatMap: response =>
-            response.header.rcode match
-               case RCode.NoError  => Right(response.answersOf(recordType))
-               case RCode.NxDomain => Left(DnsError.NxDomain(domain))
-               case RCode.ServFail => Left(DnsError.ServFail(s"Resolver returned SERVFAIL for ${domain.value}"))
-               case RCode.Refused  => Left(DnsError.Refused(s"Resolver refused query for ${domain.value}"))
-               case RCode.FormErr  => Left(DnsError.FormatError(s"Resolver returned FORMERR for ${domain.value}"))
-               case other          => Left(DnsError.MalformedPacket(s"Unexpected DNS RCODE: $other"))
+            if response.header.truncated then Left(DnsError.TruncatedResponse(domain))
+            else
+               response.rcodeError(domain) match
+                  case None =>
+                    val (_, matched, _) = response.answersFor(domain, recordType, DnsClass.IN)
+                    Right(matched)
+                  case Some(err) =>
+                    Left(err)
 
       def send(query: DnsQuery): Either[DnsError, DnsResponse] =
-        if config.servers.isEmpty then Left(DnsError.MalformedPacket("No DNS servers configured"))
+        if config.servers.isEmpty then Left(DnsError.NoServersConfigured)
         else
            val maxAttempts = config.retries.max(0) + 1
 
@@ -121,29 +132,39 @@ object DnsClient:
                server: DnsServer,
                attemptsLeft: Int,
                lastError: DnsError
-           ): Either[(DnsError, Boolean), DnsResponse] =
-             if attemptsLeft <= 0 then Left((lastError, true)) // exhausted retries -> fail over
+           ): Either[DnsError, DnsResponse] =
+             if attemptsLeft <= 0 then Left(lastError)
              else
                 send(query, server, config.timeout) match
-                   case Right(resp) if resp.header.rcode == RCode.ServFail =>
-                     Left((DnsError.ServFail(s"Server ${server.host}:${server.port} returned SERVFAIL"), true))
                    case Right(resp) =>
                      Right(resp)
                    case Left(err @ (_: DnsError.Timeout | _: DnsError.NetworkFailure)) =>
                      tryServer(server, attemptsLeft - 1, err)
                    case Left(err) =>
-                     Left((err, false)) // non-retryable error -> abort immediately
+                     Left(err)
 
            @tailrec
-           def tryServers(remaining: List[DnsServer], lastError: DnsError): Either[DnsError, DnsResponse] = remaining match
-              case Nil            => Left(lastError)
+           def tryServers(
+               remaining: List[DnsServer],
+               lastResult: Either[DnsError, DnsResponse]
+           ): Either[DnsError, DnsResponse] = remaining match
+              case Nil            => lastResult
               case server :: rest =>
-                tryServer(server, maxAttempts, lastError) match
-                   case Right(resp)        => Right(resp)
-                   case Left((err, true))  => tryServers(rest, err)
-                   case Left((err, false)) => Left(err)
+                tryServer(server, maxAttempts, DnsError.NoServersConfigured) match
+                   case Right(resp) if isFailoverRCode(resp.effectiveRCode) =>
+                     // Fail over to next server, but preserve this raw response if no later server succeeds
+                     tryServers(rest, Right(resp))
+                   case Right(resp) =>
+                     Right(resp)
+                   case Left(err) =>
+                     val nextFallback = if lastResult.isRight then lastResult else Left(err)
+                     tryServers(rest, nextFallback)
 
-           tryServers(config.servers.toList, DnsError.MalformedPacket("No DNS servers attempted"))
+           tryServers(config.servers.toList, Left(DnsError.NoServersConfigured))
+
+      private def isFailoverRCode(rcode: RCode): Boolean = rcode match
+         case RCode.ServFail | RCode.Refused | RCode.NotImp | RCode.FormErr => true
+         case _                                                             => false
 
       def send(query: DnsQuery, server: DnsServer): Either[DnsError, DnsResponse] = send(query, server, config.timeout)
 
@@ -152,7 +173,9 @@ object DnsClient:
           server: DnsServer,
           timeout: FiniteDuration
       ): Either[DnsError, DnsResponse] =
-         val resolvedQuery = if query.id.isDefined then query else query.copy(id = Some(rng.nextInt(0x10000)))
+         val resolvedQuery =
+           if query.id.isDefined then query
+           else query.copy(id = Some(rng.nextInt(0x10000)))
          SyncTransport
            .send(resolvedQuery, server, timeout, config.maxUdpPayloadSize)
            .flatMap: response =>
@@ -177,7 +200,8 @@ object DnsClient:
              authorities = Vector.empty,
              additionals = Vector.empty
            )
-           Right(resp.answersOf(recordType))
+           val (_, matched, _) = resp.answersFor(domain, recordType, DnsClass.IN)
+           Right(matched)
 
       def send(query: DnsQuery): Either[DnsError, DnsResponse] =
          val domain = query.question.name

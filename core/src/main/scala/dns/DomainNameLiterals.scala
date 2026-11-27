@@ -30,5 +30,5 @@ private object DomainNameLiterals:
          case Left(err) =>
            report.errorAndAbort(s"Invalid DNS domain name '$raw': ${err.reason}")
          case Right(validated) =>
-           val canonical = validated.value
-           '{ DomainName.unsafe(${ Expr(canonical) }) }
+           val labelExprs = Expr.ofSeq(validated.labels.map(Expr(_)))
+           '{ DomainName.trusted(Vector.from($labelExprs)) }

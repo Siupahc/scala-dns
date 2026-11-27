@@ -102,12 +102,104 @@ class DnsCodecSuite extends FunSuite:
       )
       assertEquals(DnsCodec.decode(loopPacket), Left(DnsError.CompressionLoop(12)))
 
-   test("rejects two-node compression pointer cycle"):
+   test("rejects two-node forward compression pointer cycle"):
       val cyclePacket = hex(
         """00 01 81 80 00 01 00 00 00 00 00 00
         |c0 0e c0 0c 00 01 00 01""".stripMargin
       )
-      assertEquals(DnsCodec.decode(cyclePacket), Left(DnsError.CompressionLoop(12)))
+      assertEquals(DnsCodec.decode(cyclePacket), Left(DnsError.InvalidPointer(12, 14)))
+
+   test("decodes IPv4-mapped AAAA address without ClassCastException"):
+      // ::ffff:192.0.2.1
+      val packet = hex(
+        """00 01 81 80 00 01 00 01 00 00 00 00
+        |07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+        |00 1c 00 01
+        |c0 0c 00 1c 00 01 00 00 00 3c 00 10
+        |00 00 00 00 00 00 00 00 00 00 ff ff c0 00 02 01""".stripMargin
+      )
+      val res  = DnsCodec.decode(packet).fold(err => fail(s"Decode failed: $err"), identity)
+      val aaaa = res.answersOf(RecordType.AAAA)
+      assertEquals(aaaa.length, 1)
+      assertEquals(aaaa.head.data.address.getAddress.toVector, hex("00 00 00 00 00 00 00 00 00 00 ff ff c0 00 02 01").toVector)
+
+   test("encodes EDNS0 OPT pseudo-record when ednsPayloadSize > 512"):
+      val query    = DnsQuery(domain"example.com", RecordType.A, id = Some(0x1234), ednsPayloadSize = Some(1232))
+      val encoded  = DnsCodec.encode(query)
+      val expected = hex(
+        """12 34 01 00 00 01 00 00 00 00 00 01
+        |07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+        |00 01 00 01
+        |00 00 29 04 d0 00 00 00 00 00 00""".stripMargin
+      )
+      assertEquals(encoded.toVector, expected.toVector)
+
+   test("decodes wire labels containing spaces (DNS-SD) and treats MSB-set TTL as 0 (RFC 2181)"):
+      // "My Printer.local" with TTL = 0x8000003c (MSB set -> 0s)
+      val packet = hex(
+        """00 02 81 80 00 01 00 01 00 00 00 00
+        |0a 4d 79 20 50 72 69 6e 74 65 72 05 6c 6f 63 61 6c 00
+        |00 01 00 01
+        |c0 0c 00 01 00 01 80 00 00 3c 00 04 0a 00 00 01""".stripMargin
+      )
+      val res = DnsCodec.decode(packet).fold(err => fail(s"Decode failed: $err"), identity)
+      assertEquals(res.answers.head.name.value, "my printer.local")
+      assertEquals(res.answers.head.ttl, 0.seconds)
+
+   test("validateAgainst checks QR, opcode, ID, and question match (RFC 5452)"):
+      val query       = DnsQuery(domain"example.com", RecordType.A, id = Some(0x1234))
+      val validPacket = hex(
+        """12 34 81 80 00 01 00 01 00 00 00 00
+        |07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+        |00 01 00 01
+        |c0 0c 00 01 00 01 00 00 00 3c 00 04 5d b8 d8 22""".stripMargin
+      )
+      val res = DnsCodec.decode(validPacket).toOption.get
+      assert(res.validateAgainst(query).isRight)
+      assert(res.validateAgainst(DnsQuery(domain"other.com", RecordType.A, id = Some(0x1234))).isLeft)
+      assert(res.validateAgainst(DnsQuery(domain"example.com", RecordType.AAAA, id = Some(0x1234))).isLeft)
+      assert(res.validateAgainst(DnsQuery(domain"example.com", RecordType.A, id = Some(0x9999))).isLeft)
+
+   test("preserves exact label boundaries when a wire label contains a literal dot"):
+      // Label 1 = "a.b" (03 61 2e 62), Label 2 = "com" (03 63 6f 6d)
+      val dottedPacket = hex(
+        """00 03 81 80 00 01 00 00 00 00 00 00
+        |03 61 2e 62 03 63 6f 6d 00
+        |00 01 00 01""".stripMargin
+      )
+      val res = DnsCodec.decode(dottedPacket).toOption.get
+      assertNotEquals(res.questions.head.name, domain"a.b.com")
+      assertEquals(res.questions.head.name.labels, Vector("a.b", "com"))
+
+   test("answersFor follows CNAME chain and filters out unrelated owner names"):
+      val ip1  = InetAddress.getByName("1.1.1.1").asInstanceOf[Inet4Address]
+      val ip2  = InetAddress.getByName("9.9.9.9").asInstanceOf[Inet4Address]
+      val resp = DnsResponse(
+        header = DnsHeader.query(1).copy(isResponse = true, anCount = 3),
+        questions = Vector(DnsQuestion(domain"app.example.com", RecordType.A)),
+        answers = Vector(
+          ResourceRecord(domain"app.example.com", DnsClass.IN, 60.seconds, RecordData.CNAME(domain"lb.example.com")),
+          ResourceRecord(domain"lb.example.com", DnsClass.IN, 60.seconds, RecordData.A(ip1)),
+          ResourceRecord(domain"evil.example.com", DnsClass.IN, 60.seconds, RecordData.A(ip2))
+        ),
+        authorities = Vector.empty,
+        additionals = Vector.empty
+      )
+      val (terminal, matched, followedCname) = resp.answersFor(domain"app.example.com", RecordType.A)
+      assertEquals(terminal, domain"lb.example.com")
+      assertEquals(followedCname, true)
+      assertEquals(matched.map(_.data.address), Vector(ip1))
+
+   test("decodes EDNS0 OPT extended RCODE (BADVERS = 16)"):
+      val badversPacket = hex(
+        """00 04 81 80 00 01 00 00 00 00 00 01
+        |07 65 78 61 6d 70 6c 65 03 63 6f 6d 00
+        |00 01 00 01
+        |00 00 29 04 d0 01 00 00 00 00 00""".stripMargin
+      )
+      val res = DnsCodec.decode(badversPacket).fold(err => fail(s"Decode failed: $err"), identity)
+      assertEquals(res.effectiveRCode, RCode.BadVers)
+      assertEquals(res.rcodeError(domain"example.com"), Some(DnsError.UnexpectedRCode(RCode.BadVers)))
 
    test("rejects out-of-bounds pointer and truncated header"):
       assert(DnsCodec.decode(hex("00 01 02")).isLeft)

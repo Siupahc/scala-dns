@@ -3,9 +3,9 @@ package dns
 import java.net.{Inet4Address, Inet6Address}
 import scala.concurrent.duration.FiniteDuration
 
-/** Typed payload of a DNS Resource Record (RFC 1035 §3.3, plus AAAA RFC 3596 and SRV RFC 2782). */
+/** Typed payload of a DNS Resource Record (RFC 1035 §3.3, AAAA RFC 3596, SRV RFC 2782, OPT RFC 6891). */
 enum RecordData:
-   /** IPv4 host address (RFC 1035 §3.4.1, TYPE = 1). */
+   /** IPv4 host address (RFC 1035 §3.4.1, TYPE = 1, CLASS = IN). */
    case A(address: Inet4Address)
 
    /** Authoritative name server (RFC 1035 §3.3.11, TYPE = 2). */
@@ -34,11 +34,20 @@ enum RecordData:
    /** Text strings (RFC 1035 §3.3.14, TYPE = 16). */
    case TXT(strings: Vector[String])
 
-   /** IPv6 host address (RFC 3596, TYPE = 28). */
+   /** IPv6 host address (RFC 3596, TYPE = 28, CLASS = IN). */
    case AAAA(address: Inet6Address)
 
    /** Service locator (RFC 2782, TYPE = 33). */
    case SRV(priority: Int, weight: Int, port: Int, target: DomainName)
 
-   /** Unrecognized or unparsed record type, preserved as raw octets. */
+   /** EDNS0 OPT pseudo-record (RFC 6891 §6, TYPE = 41). */
+   case OPT(
+       udpPayloadSize: Int,
+       extendedRCode: Int,
+       version: Int,
+       dnssecOk: Boolean,
+       rawOptions: Vector[Byte]
+   )
+
+   /** Unrecognized or class-specific unparsed record type, preserved as raw octets. */
    case Unknown(typeCode: Int, raw: Vector[Byte])
