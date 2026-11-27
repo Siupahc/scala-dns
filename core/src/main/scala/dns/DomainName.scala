@@ -1,5 +1,7 @@
 package dns
 
+import scala.annotation.tailrec
+
 /** A validated DNS domain name according to RFC 1034 §3.1 and RFC 1035 §2.3.4.
   *
   * Stored in canonical lowercase form without a trailing dot, except for the root domain which is represented as `"."`.
@@ -31,40 +33,42 @@ object DomainName:
    def fromLabels(labels: Vector[String]): Either[DnsError.InvalidDomainName, DomainName] =
      if labels.isEmpty then Right(Root)
      else
-        var wireLength            = 1 // terminating 0x00 root label
-        var error: Option[String] = None
-        var i                     = 0
-        while i < labels.length && error.isEmpty do
-           val label = labels(i)
-           if label.isEmpty then error = Some("Empty label is not allowed")
-           else if label.length > MaxLabelLength then error = Some(s"Label '$label' exceeds maximum length of $MaxLabelLength octets")
-           else if !isValidLabel(label) then error = Some(s"Label '$label' contains invalid non-ASCII or control characters")
-           else wireLength += 1 + label.length
-           i += 1
+        @tailrec
+        def loop(index: Int, wireLength: Int): Either[DnsError.InvalidDomainName, DomainName] =
+          if index >= labels.length then
+             if wireLength > MaxWireLength then
+                Left(
+                  DnsError.InvalidDomainName(
+                    labels.mkString("."),
+                    s"Wire length $wireLength exceeds maximum of $MaxWireLength octets"
+                  )
+                )
+             else Right(labels.map(_.toLowerCase(java.util.Locale.ROOT)).mkString("."))
+          else
+             val label = labels(index)
+             if label.isEmpty then Left(DnsError.InvalidDomainName(labels.mkString("."), "Empty label is not allowed"))
+             else if label.length > MaxLabelLength then
+                Left(
+                  DnsError.InvalidDomainName(
+                    labels.mkString("."),
+                    s"Label '$label' exceeds maximum length of $MaxLabelLength octets"
+                  )
+                )
+             else if !isValidLabel(label) then
+                Left(
+                  DnsError.InvalidDomainName(
+                    labels.mkString("."),
+                    s"Label '$label' contains invalid non-ASCII or control characters"
+                  )
+                )
+             else loop(index + 1, wireLength + 1 + label.length)
 
-        error match
-           case Some(reason) =>
-             Left(DnsError.InvalidDomainName(labels.mkString("."), reason))
-           case None if wireLength > MaxWireLength =>
-             Left(
-               DnsError.InvalidDomainName(
-                 labels.mkString("."),
-                 s"Wire length $wireLength exceeds maximum of $MaxWireLength octets"
-               )
-             )
-           case None =>
-             Right(labels.map(_.toLowerCase(java.util.Locale.ROOT)).mkString("."))
+        loop(index = 0, wireLength = 1) // 1 for terminating 0x00 root label
 
    def unsafe(raw: String): DomainName = fromString(raw).fold(err => throw new IllegalArgumentException(err.reason), identity)
 
-   private def isValidLabel(label: String): Boolean =
-      var i = 0
-      while i < label.length do
-         val c = label.charAt(i)
-         // Printable non-whitespace ASCII (0x21..0x7E), excluding '.'
-         if c < 0x21 || c > 0x7e || c == '.' then return false
-         i += 1
-      true
+   // Printable non-whitespace ASCII (0x21..0x7E), excluding '.'
+   private def isValidLabel(label: String): Boolean = label.forall(c => c >= 0x21 && c <= 0x7e && c != '.')
 
    extension (name: DomainName)
       def value: String = name

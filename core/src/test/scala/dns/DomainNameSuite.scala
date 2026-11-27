@@ -48,3 +48,10 @@ class DomainNameSuite extends FunSuite:
    test("rejects whitespace and non-ASCII characters"):
       assert(DomainName.fromString("ex ample.com").isLeft)
       assert(DomainName.fromString("éxample.com").isLeft)
+
+   test("domain interpolator validates literals at compile time"):
+      val d = domain"GitHub.COM."
+      assertEquals(d.value, "github.com")
+      assertEquals(domain".", DomainName.Root)
+      assert(compileErrors("""domain"foo..bar"""").nonEmpty)
+      assert(compileErrors("""val x = "a"; domain"${x}.com"""").nonEmpty)

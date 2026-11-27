@@ -10,7 +10,7 @@ class DnsCodecSuite extends FunSuite:
       clean.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
 
    test("encodes a standard A query according to RFC 1035"):
-      val query   = DnsQuery(id = 0x1234, domain = DomainName.unsafe("example.com"), recordType = RecordType.A)
+      val query   = DnsQuery(domain"example.com", RecordType.A, id = Some(0x1234))
       val encoded = DnsCodec.encode(query)
 
       val expected = hex(
@@ -118,7 +118,7 @@ class DnsCodecSuite extends FunSuite:
       assertEquals(DnsCodec.decode(badPtr), Left(DnsError.InvalidPointer(12, 255)))
 
    test("TCP framing round-trips cleanly"):
-      val payload      = DnsCodec.encode(DnsQuery(42, DomainName.unsafe("example.com"), RecordType.A))
+      val payload      = DnsCodec.encode(DnsQuery(domain"example.com", RecordType.A, id = Some(42)))
       val roundTripped = for
          framed   <- DnsCodec.frameTcp(payload)
          unframed <- DnsCodec.unframeTcp(framed)

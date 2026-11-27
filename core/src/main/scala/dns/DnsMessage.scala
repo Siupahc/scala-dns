@@ -17,23 +17,26 @@ final case class ResourceRecord[+A <: RecordData](
     data: A
 )
 
-/** A DNS query ready to be encoded and sent to a resolver. */
+/** A DNS query ready to be encoded and sent to a resolver.
+  *
+  * When `id` is `None`, the client automatically assigns a cryptographically random 16-bit transaction ID before sending.
+  */
 final case class DnsQuery(
-    id: Int,
     question: DnsQuestion,
+    id: Option[Int],
     recursionDesired: Boolean
 )
 
 object DnsQuery:
    def apply(
-       id: Int,
        domain: DomainName,
        recordType: RecordType[? <: RecordData],
+       id: Option[Int] = None,
        recursionDesired: Boolean = true,
        dnsClass: DnsClass = DnsClass.IN
    ): DnsQuery = DnsQuery(
-     id = id & 0xffff,
      question = DnsQuestion(domain, recordType, dnsClass),
+     id = id.map(_ & 0xffff),
      recursionDesired = recursionDesired
    )
 

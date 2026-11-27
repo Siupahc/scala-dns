@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.net.{Inet4Address, Inet6Address, InetAddress}
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
+import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
 /** Pure binary encoder and decoder for DNS messages according to RFC 1035 §4.1 and §4.2.2. */
@@ -13,7 +14,7 @@ object DnsCodec:
    def encode(query: DnsQuery): Array[Byte] =
       val out    = new ByteArrayOutputStream(64)
       val header = DnsHeader.query(
-        id = query.id,
+        id = query.id.getOrElse(0),
         recursionDesired = query.recursionDesired,
         qdCount = 1
       )
@@ -121,37 +122,39 @@ object DnsCodec:
        startOffset: Int,
        count: Int
    ): Either[DnsError, (Vector[DnsQuestion], Int)] =
-      val builder = Vector.newBuilder[DnsQuestion]
-      var offset  = startOffset
-      var i       = 0
-      while i < count do
-         readDomainName(bytes, offset) match
-            case Left(err)                => return Left(err)
-            case Right((name, afterName)) =>
-              if afterName + 4 > bytes.length then return Left(DnsError.UnexpectedEof(afterName, 4, bytes.length - afterName))
-              val qtype  = RecordType.fromCode(readU16Unsafe(bytes, afterName))
-              val qclass = DnsClass.fromCode(readU16Unsafe(bytes, afterName + 2))
-              builder += DnsQuestion(name, qtype, qclass)
-              offset = afterName + 4
-         i += 1
-      Right((builder.result(), offset))
+      @tailrec
+      def loop(remaining: Int, offset: Int, acc: Vector[DnsQuestion]): Either[DnsError, (Vector[DnsQuestion], Int)] =
+        if remaining <= 0 then Right((acc, offset))
+        else
+           readDomainName(bytes, offset) match
+              case Left(err)                => Left(err)
+              case Right((name, afterName)) =>
+                if afterName + 4 > bytes.length then Left(DnsError.UnexpectedEof(afterName, 4, bytes.length - afterName))
+                else
+                   val qtype  = RecordType.fromCode(readU16Unsafe(bytes, afterName))
+                   val qclass = DnsClass.fromCode(readU16Unsafe(bytes, afterName + 2))
+                   loop(remaining - 1, afterName + 4, acc :+ DnsQuestion(name, qtype, qclass))
+
+      loop(count, startOffset, Vector.empty)
 
    private def readRecords(
        bytes: Array[Byte],
        startOffset: Int,
        count: Int
    ): Either[DnsError, (Vector[ResourceRecord[RecordData]], Int)] =
-      val builder = Vector.newBuilder[ResourceRecord[RecordData]]
-      var offset  = startOffset
-      var i       = 0
-      while i < count do
-         readRecord(bytes, offset) match
-            case Left(err)               => return Left(err)
-            case Right((rr, nextOffset)) =>
-              builder += rr
-              offset = nextOffset
-         i += 1
-      Right((builder.result(), offset))
+      @tailrec
+      def loop(
+          remaining: Int,
+          offset: Int,
+          acc: Vector[ResourceRecord[RecordData]]
+      ): Either[DnsError, (Vector[ResourceRecord[RecordData]], Int)] =
+        if remaining <= 0 then Right((acc, offset))
+        else
+           readRecord(bytes, offset) match
+              case Left(err)               => Left(err)
+              case Right((rr, nextOffset)) => loop(remaining - 1, nextOffset, acc :+ rr)
+
+      loop(count, startOffset, Vector.empty)
 
    private def readRecord(
        bytes: Array[Byte],
@@ -182,46 +185,50 @@ object DnsCodec:
        bytes: Array[Byte],
        startOffset: Int
    ): Either[DnsError, (DomainName, Int)] =
-      val labels     = Vector.newBuilder[String]
-      var pos        = startOffset
-      var nextOffset = -1 // offset to resume after the name once a pointer is followed
-      var visited    = Set.empty[Int]
-      var wireLen    = 1  // terminating 0x00 octet
-      var done       = false
-
-      while !done do
-         if pos >= bytes.length then return Left(DnsError.UnexpectedEof(pos, 1, 0))
-
-         val len = bytes(pos) & 0xff
-         if len == 0 then
-            if nextOffset == -1 then nextOffset = pos + 1
-            done = true
-         else if (len & 0xc0) == 0xc0 then
-            // Compression pointer (RFC 1035 §4.1.4)
-            if pos + 1 >= bytes.length then return Left(DnsError.UnexpectedEof(pos, 2, bytes.length - pos))
-            val target = ((len & 0x3f) << 8) | (bytes(pos + 1) & 0xff)
-            if target >= bytes.length then return Left(DnsError.InvalidPointer(pos, target))
-            if visited.contains(pos) || visited.contains(target) || target == pos then return Left(DnsError.CompressionLoop(target))
-            visited = visited + pos
-            if nextOffset == -1 then nextOffset = pos + 2
-            pos = target
-         else if (len & 0xc0) != 0 then
-            return Left(
-              DnsError.MalformedPacket(f"Invalid label length prefix 0x$len%02x at offset $pos")
-            )
-         else
-            if pos + 1 + len > bytes.length then return Left(DnsError.UnexpectedEof(pos + 1, len, bytes.length - (pos + 1)))
-            wireLen += 1 + len
-            if wireLen > DomainName.MaxWireLength then
-               return Left(
-                 DnsError.MalformedPacket(
-                   s"Decoded domain name exceeds maximum wire length of ${DomainName.MaxWireLength} octets"
+      @tailrec
+      def loop(
+          pos: Int,
+          nextOffset: Option[Int],
+          visited: Set[Int],
+          wireLen: Int,
+          acc: Vector[String]
+      ): Either[DnsError, (DomainName, Int)] =
+        if pos >= bytes.length then Left(DnsError.UnexpectedEof(pos, 1, 0))
+        else
+           val len = bytes(pos) & 0xff
+           if len == 0 then
+              val resumeAt = nextOffset.getOrElse(pos + 1)
+              DomainName.fromLabels(acc).map(name => (name, resumeAt))
+           else if (len & 0xc0) == 0xc0 then
+              // Compression pointer (RFC 1035 §4.1.4)
+              if pos + 1 >= bytes.length then Left(DnsError.UnexpectedEof(pos, 2, bytes.length - pos))
+              else
+                 val target = ((len & 0x3f) << 8) | (bytes(pos + 1) & 0xff)
+                 if target >= bytes.length then Left(DnsError.InvalidPointer(pos, target))
+                 else if visited.contains(pos) || visited.contains(target) || target == pos then Left(DnsError.CompressionLoop(target))
+                 else
+                    loop(
+                      pos = target,
+                      nextOffset = nextOffset.orElse(Some(pos + 2)),
+                      visited = visited + pos,
+                      wireLen = wireLen,
+                      acc = acc
+                    )
+           else if (len & 0xc0) != 0 then Left(DnsError.MalformedPacket(f"Invalid label length prefix 0x$len%02x at offset $pos"))
+           else if pos + 1 + len > bytes.length then Left(DnsError.UnexpectedEof(pos + 1, len, bytes.length - (pos + 1)))
+           else
+              val newWireLen = wireLen + 1 + len
+              if newWireLen > DomainName.MaxWireLength then
+                 Left(
+                   DnsError.MalformedPacket(
+                     s"Decoded domain name exceeds maximum wire length of ${DomainName.MaxWireLength} octets"
+                   )
                  )
-               )
-            labels += new String(bytes, pos + 1, len, StandardCharsets.US_ASCII)
-            pos += 1 + len
+              else
+                 val label = new String(bytes, pos + 1, len, StandardCharsets.US_ASCII)
+                 loop(pos + 1 + len, nextOffset, visited, newWireLen, acc :+ label)
 
-      DomainName.fromLabels(labels.result()).map(name => (name, nextOffset))
+      loop(pos = startOffset, nextOffset = None, visited = Set.empty, wireLen = 1, acc = Vector.empty)
 
    private def readRecordData(
        bytes: Array[Byte],
@@ -322,20 +329,23 @@ object DnsCodec:
        offset: Int,
        rdEnd: Int
    ): Either[DnsError, Vector[String]] =
-      val builder = Vector.newBuilder[String]
-      var pos     = offset
-      while pos < rdEnd do
-         val strLen = bytes(pos) & 0xff
-         pos += 1
-         if pos + strLen > rdEnd then
-            return Left(
-              DnsError.MalformedPacket(
-                s"TXT character-string length $strLen exceeds RDATA boundary at offset $pos"
+      @tailrec
+      def loop(pos: Int, acc: Vector[String]): Either[DnsError, Vector[String]] =
+        if pos >= rdEnd then Right(acc)
+        else
+           val strLen  = bytes(pos) & 0xff
+           val dataPos = pos + 1
+           if dataPos + strLen > rdEnd then
+              Left(
+                DnsError.MalformedPacket(
+                  s"TXT character-string length $strLen exceeds RDATA boundary at offset $dataPos"
+                )
               )
-            )
-         builder += new String(bytes, pos, strLen, StandardCharsets.UTF_8)
-         pos += strLen
-      Right(builder.result())
+           else
+              val str = new String(bytes, dataPos, strLen, StandardCharsets.UTF_8)
+              loop(dataPos + strLen, acc :+ str)
+
+      loop(offset, Vector.empty)
 
    private def requireBytes(bytes: Array[Byte], offset: Int, needed: Int): Either[DnsError, Unit] =
      if offset + needed > bytes.length then Left(DnsError.UnexpectedEof(offset, needed, math.max(0, bytes.length - offset)))
