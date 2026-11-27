@@ -15,9 +15,9 @@ Requires **Scala 3.3+** and **Java 17+**.
 ## Installation
 
 ```scala
-libraryDependencies += "io.github.siupahc" %% "scala-dns-core" % "<version>"
-libraryDependencies += "io.github.siupahc" %% "scala-dns-sync" % "<version>"
-libraryDependencies += "io.github.siupahc" %% "scala-dns-zio"  % "<version>"
+libraryDependencies += "ch.siupahc" %% "scala-dns-core" % "<version>"
+libraryDependencies += "ch.siupahc" %% "scala-dns-sync" % "<version>"
+libraryDependencies += "ch.siupahc" %% "scala-dns-zio"  % "<version>"
 ```
 
 ## Usage

@@ -5,7 +5,7 @@ val munitVersion     = "1.3.6"
 inThisBuild(
   List(
     scalaVersion := scala3LtsVersion,
-    organization := "io.github.siupahc",
+    organization := "ch.siupahc",
     homepage     := Some(url("https://github.com/Siupahc/scala-dns")),
     licenses     := List(License.Apache2),
     developers   := List(
