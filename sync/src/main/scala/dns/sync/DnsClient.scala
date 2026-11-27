@@ -1,6 +1,7 @@
 package dns.sync
 
 import dns.*
+import java.net.Inet4Address
 import java.security.SecureRandom
 import scala.annotation.{tailrec, targetName}
 import scala.concurrent.duration.*
@@ -8,7 +9,7 @@ import scala.concurrent.duration.*
 /** Synchronous DNS client built purely on the JVM standard library (0 external dependencies).
   *
   * Offers two API levels:
-  *   - High-level typed resolution via [[resolve]]
+  *   - High-level typed resolution via [[resolve]] and convenience helpers (`resolveA`, `resolveSrv`, etc.)
   *   - Low-level dig-style full message inspection via [[send]]
   */
 trait DnsClient:
@@ -27,6 +28,43 @@ trait DnsClient:
        domain: String,
        recordType: RecordType[A]
    ): Either[DnsError, Vector[ResourceRecord[A]]] = DomainName.fromString(domain).flatMap(resolve(_, recordType))
+
+   // --- Convenience helpers ---
+
+   def resolveA(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.A]]] = resolve(domain, RecordType.A)
+
+   @targetName("resolveAString")
+   def resolveA(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.A]]] = resolve(domain, RecordType.A)
+
+   def resolveAAAA(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.AAAA]]] = resolve(domain, RecordType.AAAA)
+
+   @targetName("resolveAAAAString")
+   def resolveAAAA(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.AAAA]]] = resolve(domain, RecordType.AAAA)
+
+   def resolveTxt(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.TXT]]] = resolve(domain, RecordType.TXT)
+
+   @targetName("resolveTxtString")
+   def resolveTxt(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.TXT]]] = resolve(domain, RecordType.TXT)
+
+   def resolveMx(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.MX]]] = resolve(domain, RecordType.MX)
+
+   @targetName("resolveMxString")
+   def resolveMx(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.MX]]] = resolve(domain, RecordType.MX)
+
+   def resolveSrv(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.SRV]]] = resolve(domain, RecordType.SRV)
+
+   @targetName("resolveSrvString")
+   def resolveSrv(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.SRV]]] = resolve(domain, RecordType.SRV)
+
+   def resolveCname(domain: DomainName): Either[DnsError, Vector[ResourceRecord[RecordData.CNAME]]] = resolve(domain, RecordType.CNAME)
+
+   @targetName("resolveCnameString")
+   def resolveCname(domain: String): Either[DnsError, Vector[ResourceRecord[RecordData.CNAME]]] = resolve(domain, RecordType.CNAME)
+
+   def lookupIpv4(domain: DomainName): Either[DnsError, Vector[Inet4Address]] = resolveA(domain).map(_.map(_.data.address))
+
+   @targetName("lookupIpv4String")
+   def lookupIpv4(domain: String): Either[DnsError, Vector[Inet4Address]] = resolveA(domain).map(_.map(_.data.address))
 
    /** Sends a [[DnsQuery]] using the client's configured servers, retries, and TCP fallback.
      *
@@ -152,7 +190,6 @@ object DnsClient:
               case server :: rest =>
                 tryServer(server, maxAttempts, DnsError.NoServersConfigured) match
                    case Right(resp) if isFailoverRCode(resp.effectiveRCode) =>
-                     // Fail over to next server, but preserve this raw response if no later server succeeds
                      tryServers(rest, Right(resp))
                    case Right(resp) =>
                      Right(resp)
