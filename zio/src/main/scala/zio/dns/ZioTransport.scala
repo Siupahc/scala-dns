@@ -1,146 +1,307 @@
 package zio.dns
 
 import dns.*
-import java.io.{DataInputStream, EOFException, IOException}
-import java.net.{DatagramPacket, DatagramSocket, InetAddress, InetSocketAddress, Socket, SocketTimeoutException}
+import java.io.{EOFException, IOException}
+import java.net.{InetAddress, InetSocketAddress}
+import java.nio.ByteBuffer
+import java.nio.channels.{AsynchronousSocketChannel, CompletionHandler, DatagramChannel, SelectionKey, Selector}
 import java.util.Arrays
-import scala.annotation.tailrec
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.FiniteDuration
 import zio.*
 
-private[dns] object ZioTransport:
+/** Non-blocking NIO transport for ZIO 2:
+  *   - **UDP**: single shared non-blocking `Selector` event loop driving `DatagramChannel`s.
+  *   - **TCP**: NIO.2 `AsynchronousSocketChannel` with `CompletionHandler` bridged into `ZIO.asyncInterrupt`.
+  *
+  * Zero threads are blocked per in-flight DNS query, and ZIO timeouts/interruptions cancel underlying channels immediately.
+  */
+final private[dns] class ZioTransport private (
+    selector: Selector,
+    pendingOps: ConcurrentLinkedQueue[ZioTransport.Op],
+    running: AtomicBoolean,
+    selectorThread: Thread
+):
+   import ZioTransport.*
 
    def send(
        query: DnsQuery,
        server: DnsServer,
        timeout: Duration,
        maxUdpPayloadSize: Int
-   ): IO[DnsError, DnsResponse] = ZIO
-     .suspendSucceed:
-        val deadlineNanos = java.lang.System.nanoTime() + timeout.toNanos
-        server.transport match
-           case DnsTransport.Udp => sendUdp(query, server, timeout, deadlineNanos, maxUdpPayloadSize)
-           case DnsTransport.Tcp => sendTcp(query, server, timeout, deadlineNanos)
-     .timeoutFail(DnsError.Timeout(toScalaFinite(timeout)))(timeout)
+   ): IO[DnsError, DnsResponse] =
+      val effect = for
+         remoteAddr <- resolveServerHost(server.host, timeout)
+         response   <- server.transport match
+            case DnsTransport.Udp => sendUdp(query, remoteAddr, server.port, maxUdpPayloadSize, timeout)
+            case DnsTransport.Tcp => sendTcp(query, remoteAddr, server.port, timeout)
+      yield response
+      effect.timeoutFail(DnsError.Timeout(toScalaFinite(timeout)))(timeout)
 
    private def sendUdp(
        query: DnsQuery,
-       server: DnsServer,
-       timeout: Duration,
-       deadlineNanos: Long,
-       maxUdpPayloadSize: Int
-   ): IO[DnsError, DnsResponse] = ZIO.acquireReleaseWith(
-     ZIO.attemptBlocking(new DatagramSocket()).refineOrDie(mapIoError(timeout))
-   )(socket => ZIO.succeed(socket.close())): socket =>
-      ZIO
-        .attemptBlockingCancelable {
-          val remoteAddr = InetAddress.getByName(server.host)
-          socket.connect(remoteAddr, server.port)
-
-          val reqBytes = DnsCodec.encode(query)
-          socket.send(new DatagramPacket(reqBytes, reqBytes.length))
-
-          val buf = new Array[Byte](maxUdpPayloadSize.max(512))
-
-          @tailrec
-          def receiveValid(): Either[DnsError, DnsResponse] =
-             val remMs = remainingMillis(deadlineNanos)
-             if remMs <= 0 then Left(DnsError.Timeout(toScalaFinite(timeout)))
-             else
-                socket.setSoTimeout(remMs)
-                val resPkt = new DatagramPacket(buf, buf.length)
-                socket.receive(resPkt)
-                val raw = Arrays.copyOf(buf, resPkt.getLength)
-                DnsCodec.decodeHeaderAndQuestions(raw) match
-                   case Right((header, questions)) =>
-                     DnsResponse.validateHeaderAndQuestions(header, questions, query) match
-                        case Left(_) =>
-                          receiveValid()
-                        case Right(_) if header.truncated =>
-                          DnsCodec.decode(raw) match
-                             case Right(resp) => Right(resp)
-                             case Left(_)     =>
-                               Right(DnsResponse(header, questions, Vector.empty, Vector.empty, Vector.empty))
-                        case Right(_) =>
-                          DnsCodec.decode(raw)
-                   case Left(_) =>
-                     receiveValid()
-
-          receiveValid()
-        }(ZIO.succeed(socket.close()))
-        .refineOrDie(mapIoError(timeout))
-        .flatMap(ZIO.fromEither)
+       remoteAddr: InetAddress,
+       port: Int,
+       maxUdpPayloadSize: Int,
+       timeout: Duration
+   ): IO[DnsError, DnsResponse] = ZIO.suspendSucceed:
+      val channel = DatagramChannel.open()
+      try
+         channel.configureBlocking(false)
+         channel.connect(new InetSocketAddress(remoteAddr, port))
+         val reqBytes = DnsCodec.encode(query)
+         val written  = channel.write(ByteBuffer.wrap(reqBytes))
+         if written < reqBytes.length then
+            safeClose(channel)
+            ZIO.fail(DnsError.NetworkFailure(new IOException(s"Partial UDP write: $written/${reqBytes.length} bytes")))
+         else
+            val completed = new AtomicBoolean(false)
+            ZIO.asyncInterrupt[Any, DnsError, DnsResponse]: cb =>
+               val safeCb: IO[DnsError, DnsResponse] => Unit = result => if completed.compareAndSet(false, true) then cb(result)
+               pendingOps.add(Op.Register(channel, query, maxUdpPayloadSize.max(512), safeCb))
+               selector.wakeup()
+               Left(ZIO.succeed {
+                 completed.set(true)
+                 pendingOps.add(Op.Cancel(channel))
+                 selector.wakeup()
+               })
+      catch
+         case e: IOException =>
+           safeClose(channel)
+           ZIO.fail(DnsError.NetworkFailure(e))
+         case e: IllegalArgumentException =>
+           safeClose(channel)
+           ZIO.fail(DnsError.NetworkFailure(e))
 
    private def sendTcp(
        query: DnsQuery,
-       server: DnsServer,
-       timeout: Duration,
-       deadlineNanos: Long
+       remoteAddr: InetAddress,
+       port: Int,
+       timeout: Duration
    ): IO[DnsError, DnsResponse] = ZIO
      .fromEither(DnsCodec.frameTcp(DnsCodec.encode(query)))
      .flatMap: framed =>
         ZIO.acquireReleaseWith(
-          ZIO.attemptBlocking(new Socket()).refineOrDie(mapIoError(timeout))
-        )(socket => ZIO.succeed(socket.close())): socket =>
-           ZIO
-             .attemptBlockingCancelable {
-               val connectMs = remainingMillis(deadlineNanos)
-               if connectMs <= 0 then Left(DnsError.Timeout(toScalaFinite(timeout)))
-               else
-                  socket.connect(new InetSocketAddress(server.host, server.port), connectMs)
+          ZIO.attempt(AsynchronousSocketChannel.open()).refineOrDie(mapIoError(timeout))
+        )(ch => ZIO.succeed(safeClose(ch))): ch =>
+           for
+              _        <- asyncConnect(ch, new InetSocketAddress(remoteAddr, port), timeout)
+              _        <- asyncWriteFully(ch, ByteBuffer.wrap(framed), timeout)
+              lenBytes <- asyncReadFully(ch, 2, timeout)
+              len = ((lenBytes(0) & 0xff) << 8) | (lenBytes(1) & 0xff)
+              body  <- asyncReadFully(ch, len, timeout)
+              resp  <- ZIO.fromEither(DnsCodec.decode(body))
+              valid <- ZIO.fromEither(resp.validateAgainst(query))
+           yield valid
 
-                  val writeMs = remainingMillis(deadlineNanos)
-                  if writeMs <= 0 then Left(DnsError.Timeout(toScalaFinite(timeout)))
-                  else
-                     socket.setSoTimeout(writeMs)
-                     val out = socket.getOutputStream
-                     out.write(framed)
-                     out.flush()
-
-                     val in = new DataInputStream(socket.getInputStream)
-                     for
-                        lenBytes <- readExactWithDeadline(socket, in, 2, deadlineNanos, timeout)
-                        len = ((lenBytes(0) & 0xff) << 8) | (lenBytes(1) & 0xff)
-                        body  <- readExactWithDeadline(socket, in, len, deadlineNanos, timeout)
-                        resp  <- DnsCodec.decode(body)
-                        valid <- resp.validateAgainst(query)
-                     yield valid
-             }(ZIO.succeed(socket.close()))
-             .refineOrDie(mapIoError(timeout))
-             .flatMap(ZIO.fromEither)
-
-   private def readExactWithDeadline(
-       socket: Socket,
-       in: DataInputStream,
-       length: Int,
-       deadlineNanos: Long,
+   private def asyncConnect(
+       ch: AsynchronousSocketChannel,
+       addr: InetSocketAddress,
        timeout: Duration
-   ): Either[DnsError, Array[Byte]] =
-      val buf = new Array[Byte](length)
+   ): IO[DnsError, Unit] = ZIO.asyncInterrupt[Any, DnsError, Unit]: cb =>
+      ch.connect(
+        addr,
+        (),
+        new CompletionHandler[Void, Unit]:
+           def completed(result: Void, attachment: Unit): Unit = cb(ZIO.unit)
+           def failed(exc: Throwable, attachment: Unit): Unit  = cb(ZIO.fail(mapThrowable(timeout, exc)))
+      )
+      Left(ZIO.succeed(safeClose(ch)))
 
-      @tailrec
-      def loop(offset: Int): Either[DnsError, Array[Byte]] =
-        if offset >= length then Right(buf)
+   private def asyncWriteFully(
+       ch: AsynchronousSocketChannel,
+       buf: ByteBuffer,
+       timeout: Duration
+   ): IO[DnsError, Unit] =
+     if !buf.hasRemaining then ZIO.unit
+     else
+        ZIO
+          .asyncInterrupt[Any, DnsError, Unit]: cb =>
+             ch.write(
+               buf,
+               (),
+               new CompletionHandler[Integer, Unit]:
+                  def completed(n: Integer, attachment: Unit): Unit =
+                    if n < 0 then cb(ZIO.fail(DnsError.NetworkFailure(new EOFException("TCP channel closed on write"))))
+                    else cb(ZIO.unit)
+                  def failed(exc: Throwable, attachment: Unit): Unit = cb(ZIO.fail(mapThrowable(timeout, exc)))
+             )
+             Left(ZIO.succeed(safeClose(ch)))
+          .flatMap(_ => asyncWriteFully(ch, buf, timeout))
+
+   private def asyncReadFully(
+       ch: AsynchronousSocketChannel,
+       length: Int,
+       timeout: Duration
+   ): IO[DnsError, Array[Byte]] =
+      val buf                             = ByteBuffer.allocate(length)
+      def loop: IO[DnsError, Array[Byte]] =
+        if !buf.hasRemaining then ZIO.succeed(buf.array())
         else
-           val remMs = remainingMillis(deadlineNanos)
-           if remMs <= 0 then Left(DnsError.Timeout(toScalaFinite(timeout)))
-           else
-              socket.setSoTimeout(remMs)
-              val n = in.read(buf, offset, length - offset)
-              if n < 0 then Left(DnsError.UnexpectedEof(offset, length - offset, 0))
-              else loop(offset + n)
+           ZIO
+             .asyncInterrupt[Any, DnsError, Int]: cb =>
+                ch.read(
+                  buf,
+                  (),
+                  new CompletionHandler[Integer, Unit]:
+                     def completed(n: Integer, attachment: Unit): Unit  = cb(ZIO.succeed(n.intValue()))
+                     def failed(exc: Throwable, attachment: Unit): Unit = cb(ZIO.fail(mapThrowable(timeout, exc)))
+                )
+                Left(ZIO.succeed(safeClose(ch)))
+             .flatMap: n =>
+                if n < 0 then ZIO.fail(DnsError.UnexpectedEof(buf.position(), buf.remaining(), 0))
+                else loop
+      loop
 
-      loop(0)
+   private def resolveServerHost(host: String, timeout: Duration): IO[DnsError, InetAddress] =
+     if isIpLiteral(host) then ZIO.attempt(InetAddress.getByName(host)).refineOrDie(mapIoError(timeout))
+     else ZIO.attemptBlocking(InetAddress.getByName(host)).refineOrDie(mapIoError(timeout))
 
-   private def remainingMillis(deadlineNanos: Long): Int =
-      val remNanos = deadlineNanos - java.lang.System.nanoTime()
-      if remNanos <= 0L then 0
-      else ((remNanos + 999_999L) / 1_000_000L).min(Int.MaxValue.toLong).toInt
+   private[dns] def close(): UIO[Unit] = ZIO.succeed:
+      running.set(false)
+      selector.wakeup()
+      selectorThread.join(1000)
+
+private[dns] object ZioTransport:
+
+   private[dns] enum Op:
+      case Register(
+          channel: DatagramChannel,
+          query: DnsQuery,
+          maxPayloadSize: Int,
+          cb: IO[DnsError, DnsResponse] => Unit
+      )
+      case Cancel(channel: DatagramChannel)
+
+   final private case class PendingRead(
+       channel: DatagramChannel,
+       query: DnsQuery,
+       maxPayloadSize: Int,
+       cb: IO[DnsError, DnsResponse] => Unit
+   )
+
+   def make: URIO[Scope, ZioTransport] = ZIO.acquireRelease(ZIO.succeed(start()))(_.close())
+
+   private def start(): ZioTransport =
+      val selector   = Selector.open()
+      val pendingOps = new ConcurrentLinkedQueue[Op]()
+      val running    = new AtomicBoolean(true)
+      val threadRef  = new AtomicReference[Thread]()
+
+      val thread = new Thread(
+        () => runSelectorLoop(selector, pendingOps, running),
+        "scala-dns-zio-nio-selector"
+      )
+      thread.setDaemon(true)
+      threadRef.set(thread)
+      thread.start()
+      new ZioTransport(selector, pendingOps, running, thread)
+
+   private def runSelectorLoop(
+       selector: Selector,
+       pendingOps: ConcurrentLinkedQueue[Op],
+       running: AtomicBoolean
+   ): Unit =
+     try
+        while running.get() && selector.isOpen do
+           drainOps(selector, pendingOps)
+           selector.select()
+           drainOps(selector, pendingOps)
+           val keys = selector.selectedKeys().iterator()
+           while keys.hasNext do
+              val key = keys.next()
+              keys.remove()
+              if key.isValid && key.isReadable then
+                 key.attachment() match
+                    case pending: PendingRead => handleReadable(key, pending)
+                    case _                    => ()
+     catch case _: Exception => ()
+     finally
+        // Fail any remaining pending operations cleanly on shutdown
+        val keys = selector.keys().iterator()
+        while keys.hasNext do
+           val key = keys.next()
+           key.attachment() match
+              case pending: PendingRead =>
+                safeClose(pending.channel)
+                pending.cb(ZIO.fail(DnsError.NetworkFailure(new IOException("DNS transport closed"))))
+              case _ => ()
+        drainShutdown(pendingOps)
+        try selector.close()
+        catch case _: Exception => ()
+
+   private def drainOps(selector: Selector, pendingOps: ConcurrentLinkedQueue[Op]): Unit =
+      var op = pendingOps.poll()
+      while op != null do
+         op match
+            case Op.Register(ch, query, maxSize, cb) =>
+              if ch.isOpen then
+                 try
+                    val _ = ch.register(selector, SelectionKey.OP_READ, PendingRead(ch, query, maxSize, cb))
+                 catch
+                    case e: Exception =>
+                      safeClose(ch)
+                      cb(ZIO.fail(DnsError.NetworkFailure(e)))
+            case Op.Cancel(ch) =>
+              safeClose(ch)
+         op = pendingOps.poll()
+
+   private def drainShutdown(pendingOps: ConcurrentLinkedQueue[Op]): Unit =
+      var op = pendingOps.poll()
+      while op != null do
+         op match
+            case Op.Register(ch, _, _, cb) =>
+              safeClose(ch)
+              cb(ZIO.fail(DnsError.NetworkFailure(new IOException("DNS transport closed"))))
+            case Op.Cancel(ch) =>
+              safeClose(ch)
+         op = pendingOps.poll()
+
+   private def handleReadable(key: SelectionKey, pending: PendingRead): Unit =
+      val buf = ByteBuffer.allocate(pending.maxPayloadSize)
+      try
+         val n = pending.channel.read(buf)
+         if n > 0 then
+            val raw = Arrays.copyOf(buf.array(), n)
+            DnsCodec.decodeHeaderAndQuestions(raw) match
+               case Right((header, questions)) =>
+                 DnsResponse.validateHeaderAndQuestions(header, questions, pending.query) match
+                    case Left(_) =>
+                      () // stray packet -> keep key registered
+                    case Right(_) if header.truncated =>
+                      key.cancel()
+                      safeClose(pending.channel)
+                      val resp = DnsCodec
+                        .decode(raw)
+                        .getOrElse(
+                          DnsResponse(header, questions, Vector.empty, Vector.empty, Vector.empty)
+                        )
+                      pending.cb(ZIO.succeed(resp))
+                    case Right(_) =>
+                      key.cancel()
+                      safeClose(pending.channel)
+                      pending.cb(ZIO.fromEither(DnsCodec.decode(raw)))
+               case Left(_) =>
+                 () // unparseable stray datagram -> keep waiting
+      catch
+         case e: IOException =>
+           key.cancel()
+           safeClose(pending.channel)
+           pending.cb(ZIO.fail(DnsError.NetworkFailure(e)))
+
+   private def safeClose(closeable: java.io.Closeable): Unit =
+     try closeable.close()
+     catch case _: Exception => ()
+
+   private def isIpLiteral(host: String): Boolean =
+     host.nonEmpty && host.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':')
 
    private def toScalaFinite(d: Duration): FiniteDuration = FiniteDuration(d.toNanos, java.util.concurrent.TimeUnit.NANOSECONDS)
 
+   private def mapThrowable(timeout: Duration, cause: Throwable): DnsError = mapIoError(timeout).applyOrElse(cause, DnsError.NetworkFailure(_))
+
    private def mapIoError(timeout: Duration): PartialFunction[Throwable, DnsError] =
-      case _: SocketTimeoutException   => DnsError.Timeout(toScalaFinite(timeout))
       case e: EOFException             => DnsError.MalformedPacket(s"Unexpected EOF on TCP stream: ${e.getMessage}")
       case e: IOException              => DnsError.NetworkFailure(e)
       case e: IllegalArgumentException => DnsError.NetworkFailure(e)

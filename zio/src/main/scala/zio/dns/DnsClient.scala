@@ -1,12 +1,13 @@
 package zio.dns
 
 import dns.*
+import java.net.Inet4Address
 import java.security.SecureRandom
 import scala.annotation.targetName
 import zio.*
 
-/** Idiomatic ZIO 2 DNS client with scoped `ZLayer` lifecycle, EDNS0 + automatic TCP fallback, retries/failover, `/etc/resolv.conf` integration, and a
-  * concurrent single-flight TTL cache (including RFC 2308 negative caching).
+/** Idiomatic ZIO 2 DNS client with non-blocking NIO transport (`Selector` UDP + NIO.2 async TCP), scoped `ZLayer` lifecycle, EDNS0 + automatic TCP
+  * fallback, retries/failover, `/etc/resolv.conf` integration, and a concurrent single-flight TTL cache (including RFC 2308 negative caching).
   */
 trait DnsClient:
    /** Resolves records of the given [[RecordType]] for an absolute [[DomainName]] (never applies `searchDomains`).
@@ -24,6 +25,43 @@ trait DnsClient:
        domain: String,
        recordType: RecordType[A]
    ): IO[DnsError, Chunk[ResourceRecord[A]]] = ZIO.fromEither(DomainName.fromString(domain)).flatMap(resolve(_, recordType))
+
+   // --- Convenience helpers ---
+
+   def resolveA(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.A]]] = resolve(domain, RecordType.A)
+
+   @targetName("resolveAString")
+   def resolveA(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.A]]] = resolve(domain, RecordType.A)
+
+   def resolveAAAA(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.AAAA]]] = resolve(domain, RecordType.AAAA)
+
+   @targetName("resolveAAAAString")
+   def resolveAAAA(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.AAAA]]] = resolve(domain, RecordType.AAAA)
+
+   def resolveTxt(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.TXT]]] = resolve(domain, RecordType.TXT)
+
+   @targetName("resolveTxtString")
+   def resolveTxt(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.TXT]]] = resolve(domain, RecordType.TXT)
+
+   def resolveMx(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.MX]]] = resolve(domain, RecordType.MX)
+
+   @targetName("resolveMxString")
+   def resolveMx(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.MX]]] = resolve(domain, RecordType.MX)
+
+   def resolveSrv(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.SRV]]] = resolve(domain, RecordType.SRV)
+
+   @targetName("resolveSrvString")
+   def resolveSrv(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.SRV]]] = resolve(domain, RecordType.SRV)
+
+   def resolveCname(domain: DomainName): IO[DnsError, Chunk[ResourceRecord[RecordData.CNAME]]] = resolve(domain, RecordType.CNAME)
+
+   @targetName("resolveCnameString")
+   def resolveCname(domain: String): IO[DnsError, Chunk[ResourceRecord[RecordData.CNAME]]] = resolve(domain, RecordType.CNAME)
+
+   def lookupIpv4(domain: DomainName): IO[DnsError, Chunk[Inet4Address]] = resolveA(domain).map(_.map(_.data.address))
+
+   @targetName("lookupIpv4String")
+   def lookupIpv4(domain: String): IO[DnsError, Chunk[Inet4Address]] = resolveA(domain).map(_.map(_.data.address))
 
    /** Sends a [[DnsQuery]] using the client's configured servers, retries, and TCP fallback.
      *
@@ -57,6 +95,50 @@ object DnsClient:
        recordType: RecordType[A]
    ): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[A]]] = ZIO.serviceWithZIO[DnsClient](_.resolve(domain, recordType))
 
+   def resolveA(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.A]]] = ZIO.serviceWithZIO[DnsClient](_.resolveA(domain))
+
+   @targetName("resolveAString")
+   def resolveA(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.A]]] = ZIO.serviceWithZIO[DnsClient](_.resolveA(domain))
+
+   def resolveAAAA(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.AAAA]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveAAAA(domain))
+
+   @targetName("resolveAAAAString")
+   def resolveAAAA(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.AAAA]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveAAAA(domain))
+
+   def resolveTxt(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.TXT]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveTxt(domain))
+
+   @targetName("resolveTxtString")
+   def resolveTxt(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.TXT]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveTxt(domain))
+
+   def resolveMx(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.MX]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveMx(domain))
+
+   @targetName("resolveMxString")
+   def resolveMx(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.MX]]] = ZIO.serviceWithZIO[DnsClient](_.resolveMx(domain))
+
+   def resolveSrv(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.SRV]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveSrv(domain))
+
+   @targetName("resolveSrvString")
+   def resolveSrv(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.SRV]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveSrv(domain))
+
+   def resolveCname(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.CNAME]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveCname(domain))
+
+   @targetName("resolveCnameString")
+   def resolveCname(domain: String): ZIO[DnsClient, DnsError, Chunk[ResourceRecord[RecordData.CNAME]]] =
+     ZIO.serviceWithZIO[DnsClient](_.resolveCname(domain))
+
+   def lookupIpv4(domain: DomainName): ZIO[DnsClient, DnsError, Chunk[Inet4Address]] = ZIO.serviceWithZIO[DnsClient](_.lookupIpv4(domain))
+
+   @targetName("lookupIpv4String")
+   def lookupIpv4(domain: String): ZIO[DnsClient, DnsError, Chunk[Inet4Address]] = ZIO.serviceWithZIO[DnsClient](_.lookupIpv4(domain))
+
    def send(query: DnsQuery): ZIO[DnsClient, DnsError, DnsResponse] = ZIO.serviceWithZIO[DnsClient](_.send(query))
 
    def send(query: DnsQuery, server: DnsServer): ZIO[DnsClient, DnsError, DnsResponse] = ZIO.serviceWithZIO[DnsClient](_.send(query, server))
@@ -73,29 +155,36 @@ object DnsClient:
    val live: ULayer[DnsClient] =
      ZLayer.scoped:
         for
-           config <- DnsClientConfig.fromSystem()
-           cache  <- DnsCache.make(config.cache)
-        yield new LiveDnsClient(config, cache)
+           config    <- DnsClientConfig.fromSystem()
+           transport <- ZioTransport.make
+           cache     <- DnsCache.make(config.cache)
+        yield new LiveDnsClient(config, transport, cache)
 
    /** Layer using [[DnsClientConfig.default]] (Cloudflare + Google). */
    val default: ULayer[DnsClient] = configured(DnsClientConfig.default)
 
    /** Layer configured from an explicit [[DnsClientConfig]]. */
-   def configured(config: DnsClientConfig): ULayer[DnsClient] = ZLayer.scoped(DnsCache.make(config.cache).map(new LiveDnsClient(config, _)))
+   def configured(config: DnsClientConfig): ULayer[DnsClient] = ZLayer.scoped:
+      for
+         transport <- ZioTransport.make
+         cache     <- DnsCache.make(config.cache)
+      yield new LiveDnsClient(config, transport, cache)
 
    /** Layer taking [[DnsClientConfig]] from the ZIO environment. */
    val layer: URLayer[DnsClientConfig, DnsClient] =
      ZLayer.scoped:
         for
-           config <- ZIO.service[DnsClientConfig]
-           cache  <- DnsCache.make(config.cache)
-        yield new LiveDnsClient(config, cache)
+           config    <- ZIO.service[DnsClientConfig]
+           transport <- ZioTransport.make
+           cache     <- DnsCache.make(config.cache)
+        yield new LiveDnsClient(config, transport, cache)
 
    /** Deterministic in-memory layer for ZIO Test without any network I/O. */
    def inMemory(records: Map[DomainName, Chunk[ResourceRecord[RecordData]]]): ULayer[DnsClient] = ZLayer.succeed(new InMemoryDnsClient(records))
 
    final private class LiveDnsClient(
        config: DnsClientConfig,
+       transport: ZioTransport,
        cache: DnsCache
    ) extends DnsClient:
       private val rng         = new SecureRandom()
@@ -222,10 +311,10 @@ object DnsClient:
            resolvedQuery <-
              if query.id.isDefined then ZIO.succeed(query)
              else ZIO.succeed(query.copy(id = Some(rng.nextInt(0x10000))))
-           response  <- ZioTransport.send(resolvedQuery, server, timeout, config.maxUdpPayloadSize)
+           response  <- transport.send(resolvedQuery, server, timeout, config.maxUdpPayloadSize)
            finalResp <-
              if config.fallbackToTcp && server.transport == DnsTransport.Udp && response.header.truncated then
-                ZioTransport.send(
+                transport.send(
                   resolvedQuery,
                   server.copy(transport = DnsTransport.Tcp),
                   timeout,
