@@ -28,7 +28,7 @@ jobs:
           cache: sbt
       - uses: sbt/setup-sbt@v1
       - name: Check formatting and run tests
-        run: sbt scalafmtCheckAll test
+        run: sbt scalafmtCheckAll scalafmtSbtCheck test
 
   release:
     needs: test

@@ -1,6 +1,7 @@
-val scala3LtsVersion = "3.3.9"
-val zioVersion       = "2.1.27"
-val munitVersion     = "1.3.6"
+val scala3LtsVersion       = "3.3.9"
+val zioVersion             = "2.1.27"
+val munitVersion           = "1.3.6"
+val munitScalacheckVersion = "1.3.1"
 
 inThisBuild(
   List(
@@ -47,7 +48,10 @@ lazy val core = project
   .settings(
     name := "scala-dns-core",
     description := "Pure Scala 3 DNS protocol models, codecs, and utilities with zero external dependencies",
-    libraryDependencies += "org.scalameta" %% "munit" % munitVersion % Test
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "munit"            % munitVersion           % Test,
+      "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test
+    )
   )
 
 lazy val sync = project
