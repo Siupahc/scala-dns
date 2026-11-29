@@ -1,6 +1,7 @@
 package ch.siupahc.dns
 
 import java.time.Duration
+import scala.math.Ordering.Implicits.infixOrderingOps
 import scala.annotation.tailrec
 
 /** A DNS question entry (RFC 1035 §4.1.2). */
@@ -102,6 +103,7 @@ final case class DnsResponse(
     * (with cycle protection) and returns only answer records whose owner matches the terminal name
     * and whose class matches `dnsClass`.
     *
+    * Returned TTLs are capped by the traversed aliases. Raw records are available in `answers`.
     * Returns `(terminalDomain, matchingRecords, followedCname)`.
     */
   def answersFor[A <: RecordData](
@@ -109,30 +111,40 @@ final case class DnsResponse(
       recordType: RecordType[A],
       dnsClass: DnsClass = DnsClass.IN
   ): (DomainName, Vector[ResourceRecord[A]], Boolean) =
+    val (terminal, records, aliasTtl) = answersWithAliasTtl(domain, recordType, dnsClass)
+    (terminal, records, aliasTtl.isDefined)
+
+  private[dns] def answersWithAliasTtl[A <: RecordData](
+      domain: DomainName,
+      recordType: RecordType[A],
+      dnsClass: DnsClass
+  ): (DomainName, Vector[ResourceRecord[A]], Option[Duration]) =
     @tailrec
     def followCnames(
         current: DomainName,
         visited: Set[DomainName],
-        followed: Boolean
-    ): (DomainName, Boolean) =
-      if recordType == RecordType.CNAME then (current, followed)
+        aliasTtl: Option[Duration]
+    ): (DomainName, Option[Duration]) =
+      if recordType == RecordType.CNAME then (current, aliasTtl)
       else
         answers.collectFirst {
-          case ResourceRecord(rrName, rrClass, _, RecordData.CNAME(target))
+          case ResourceRecord(rrName, rrClass, ttl, RecordData.CNAME(target))
               if rrName == current && rrClass == dnsClass =>
-            target
+            (target, ttl)
         } match
-          case Some(next) if !visited.contains(next) =>
-            followCnames(next, visited + next, followed = true)
+          case Some((next, ttl)) if !visited.contains(next) =>
+            followCnames(next, visited + next, Some(aliasTtl.fold(ttl)(_.min(ttl))))
           case _ =>
-            (current, followed)
+            (current, aliasTtl)
 
-    val (terminal, followedCname) = followCnames(domain, Set(domain), followed = false)
-    val matched                   = answers.collect:
+    val (terminal, aliasTtl) = followCnames(domain, Set(domain), None)
+    val matched              = answers.collect:
       case rr
           if rr.name == terminal && rr.dnsClass == dnsClass && matchesType(rr.data, recordType) =>
         rr.asInstanceOf[ResourceRecord[A]]
-    (terminal, matched, followedCname)
+    val effective =
+      aliasTtl.fold(matched)(limit => matched.map(rr => rr.copy(ttl = rr.ttl.min(limit))))
+    (terminal, effective, aliasTtl)
 
   private def matchesType[A <: RecordData](
       data: RecordData,

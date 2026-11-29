@@ -185,7 +185,7 @@ class DnsCodecSuite extends FunSuite:
         ResourceRecord(
           domain"app.example.com",
           DnsClass.IN,
-          Duration.ofSeconds(60),
+          Duration.ofSeconds(2),
           RecordData.CNAME(domain"lb.example.com")
         ),
         ResourceRecord(
@@ -208,6 +208,8 @@ class DnsCodecSuite extends FunSuite:
     assertEquals(terminal, domain"lb.example.com")
     assertEquals(followedCname, true)
     assertEquals(matched.map(_.data.address), Vector(ip1))
+    assertEquals(matched.map(_.ttl), Vector(Duration.ofSeconds(2)))
+    assertEquals(resp.answersOf(RecordType.A).head.ttl, Duration.ofSeconds(60))
 
   test("decodes EDNS0 OPT extended RCODE (BADVERS = 16)"):
     val badversPacket = hex(
