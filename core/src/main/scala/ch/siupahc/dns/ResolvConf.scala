@@ -1,5 +1,9 @@
 package ch.siupahc.dns
 
+import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, NoSuchFileException, Path}
+import scala.util.control.NonFatal
+
 import java.time.Duration
 
 /** Parsed representation of a POSIX `/etc/resolv.conf` file (`resolv.conf(5)`). */
@@ -25,6 +29,26 @@ final case class ResolvConf(
           ordered.distinct
 
 object ResolvConf:
+  private[dns] def readStrict(path: Path): Either[SystemDnsConfigError, ResolvConf] =
+    try
+      val conf    = ResolvConf.parse(Files.readString(path, StandardCharsets.ISO_8859_1))
+      val servers =
+        conf.nameservers.filter { server =>
+          if server.host.contains('%') then
+            server.host.contains(':') && scala.util
+              .Try(java.net.InetAddress.getByName(server.host))
+              .isSuccess
+          else HostsFile.parseIpLiteral(server.host).isDefined
+        }
+      Either.cond(
+        servers.nonEmpty,
+        conf.copy(nameservers = servers),
+        SystemDnsConfigError.NoValidNameservers(path)
+      )
+    catch
+      case _: NoSuchFileException => Left(SystemDnsConfigError.Missing(path))
+      case NonFatal(cause)        => Left(SystemDnsConfigError.Unreadable(path, cause))
+
   val DefaultNdots: Int        = 1
   val MaxNdots: Int            = 15
   val DefaultTimeout: Duration = Duration.ofSeconds(5)
