@@ -1,6 +1,13 @@
 package ch.siupahc.dns.sync
 
-import ch.siupahc.dns.{DnsServer, DomainName, HostsFile, ResolvConf}
+import ch.siupahc.dns.{
+  SystemDnsConfigError,
+  DnsObserver,
+  DnsServer,
+  DomainName,
+  HostsFile,
+  ResolvConf
+}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.time.Duration
@@ -15,8 +22,12 @@ final case class DnsClientConfig(
     timeout: Duration = Duration.ofSeconds(3),
     retries: Int = 1,
     fallbackToTcp: Boolean = true,
-    maxUdpPayloadSize: Int = 1232
-)
+    maxUdpPayloadSize: Int = 1232,
+    /** Total time budget for a high-level lookup, including retries and search candidates. */
+    lookupTimeout: Option[Duration] = None,
+    observer: DnsObserver = DnsObserver.noop
+):
+  require(lookupTimeout.forall(t => !t.isNegative && !t.isZero), "lookupTimeout must be positive")
 
 object DnsClientConfig:
   val DefaultResolvConfPath: Path = Path.of("/etc/resolv.conf")
@@ -42,6 +53,15 @@ object DnsClientConfig:
     timeout = conf.timeout,
     retries = (conf.attempts - 1).max(0)
   )
+
+  /** Requires at least one configured nameserver IP. The hosts file is optional. */
+  def fromSystemStrict(
+      resolvConfPath: Path = DefaultResolvConfPath,
+      hostsPath: Path = defaultSystemHostsPath()
+  ): Either[SystemDnsConfigError, DnsClientConfig] =
+    ResolvConf
+      .readStrict(resolvConfPath)
+      .map(conf => fromResolvConf(conf, hosts = loadHostsFile(hostsPath)))
 
   /** Loads DNS settings from the system `/etc/resolv.conf` and `/etc/hosts` (or Windows `hosts`),
     * falling back to `fallback` servers when `/etc/resolv.conf` is absent or unreadable.

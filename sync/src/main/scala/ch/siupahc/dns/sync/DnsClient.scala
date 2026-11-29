@@ -4,6 +4,7 @@ import ch.siupahc.dns.*
 import java.net.{Inet4Address, Inet6Address, InetAddress}
 import java.security.SecureRandom
 import java.time.Duration
+import scala.math.Ordering.Implicits.infixOrderingOps
 import scala.annotation.{tailrec, targetName}
 
 /** Synchronous DNS client built purely on the JVM standard library (0 external dependencies).
@@ -130,6 +131,10 @@ object DnsClient:
   /** Creates a client configured from the system `/etc/resolv.conf` and `/etc/hosts`. */
   def fromSystem(): DnsClient = apply(DnsClientConfig.fromSystem())
 
+  /** Builds a client from system nameservers or returns a startup error. */
+  def fromSystemStrict(): Either[SystemDnsConfigError, DnsClient] =
+    DnsClientConfig.fromSystemStrict().map(apply)
+
   /** Creates a client configured with the given [[DnsClientConfig]]. */
   def apply(config: DnsClientConfig): DnsClient = new LiveDnsClient(config)
 
@@ -153,8 +158,25 @@ object DnsClient:
     case (Left(err), _)                         => Left(err)
     case (_, Left(err))                         => Left(err)
 
-  final private class LiveDnsClient(config: DnsClientConfig) extends DnsClient:
-    private val rng         = new SecureRandom()
+  final private class LiveDnsClient(
+      config: DnsClientConfig,
+      deadline: Option[Long] = None,
+      rng: SecureRandom = new SecureRandom()
+  ) extends DnsClient:
+    private def withinBudget[A](run: LiveDnsClient => Either[DnsError, A]): Either[DnsError, A] =
+      val start  = System.nanoTime()
+      val result = (config.lookupTimeout, deadline) match
+        case (Some(limit), None) =>
+          val end =
+            System.nanoTime() + java.util.concurrent.TimeUnit.NANOSECONDS.convert(limit).max(0L)
+          val result = run(new LiveDnsClient(config, Some(end), rng))
+          if end - System.nanoTime() <= 0 then Left(DnsError.Timeout(limit)) else result
+        case _ => run(this)
+      config.observer.emit(
+        DnsEvent.Lookup(Duration.ofNanos(System.nanoTime() - start), result.map(_ => ()))
+      )
+      result
+
     private val resolvConf  = ResolvConf(searchDomains = config.searchDomains, ndots = config.ndots)
     private val ednsPayload = Option.when(config.maxUdpPayloadSize > 512)(config.maxUdpPayloadSize)
 
@@ -162,10 +184,17 @@ object DnsClient:
         domain: DomainName,
         recordType: RecordType[A]
     ): Either[DnsError, Vector[ResourceRecord[A]]] =
-      resolveSingle(domain, recordType)
+      withinBudget(_.resolveSingle(domain, recordType))
 
     @targetName("resolveString")
     override def resolve[A <: RecordData](
+        domain: String,
+        recordType: RecordType[A]
+    ): Either[DnsError, Vector[ResourceRecord[A]]] =
+      withinBudget(_.resolveWithinBudget(domain, recordType))
+
+    @targetName("resolveWithinBudgetString")
+    private def resolveWithinBudget[A <: RecordData](
         domain: String,
         recordType: RecordType[A]
     ): Either[DnsError, Vector[ResourceRecord[A]]] =
@@ -179,12 +208,21 @@ object DnsClient:
               resolvConf.candidates(domain).flatMap(resolveCandidates(base, _, recordType))
 
     override def lookupAddresses(domain: DomainName): Either[DnsError, Vector[InetAddress]] =
+      withinBudget(_.lookupAddressesWithinBudget(domain))
+
+    private def lookupAddressesWithinBudget(
+        domain: DomainName
+    ): Either[DnsError, Vector[InetAddress]] =
       val staticAddrs = config.hosts.lookupAddresses(domain)
       if staticAddrs.nonEmpty then Right(staticAddrs)
       else lookupAddressesDnsSingle(domain)
 
     @targetName("lookupAddressesString")
     override def lookupAddresses(domain: String): Either[DnsError, Vector[InetAddress]] =
+      withinBudget(_.lookupAddressesWithinBudget(domain))
+
+    @targetName("lookupAddressesWithinBudgetString")
+    private def lookupAddressesWithinBudget(domain: String): Either[DnsError, Vector[InetAddress]] =
       DomainName
         .fromString(domain)
         .flatMap: base =>
@@ -286,7 +324,9 @@ object DnsClient:
             attemptsLeft: Int,
             lastError: DnsError
         ): Either[DnsError, DnsResponse] =
-          if attemptsLeft <= 0 then Left(lastError)
+          if deadline.exists(_ - System.nanoTime() <= 0) then
+            Left(DnsError.Timeout(config.lookupTimeout.getOrElse(config.timeout)))
+          else if attemptsLeft <= 0 then Left(lastError)
           else
             send(query, server, config.timeout) match
               case Right(resp) =>
@@ -302,6 +342,8 @@ object DnsClient:
             lastResult: Either[DnsError, DnsResponse]
         ): Either[DnsError, DnsResponse] =
           remaining match
+            case _ if deadline.exists(_ - System.nanoTime() <= 0) =>
+              Left(DnsError.Timeout(config.lookupTimeout.getOrElse(config.timeout)))
             case Nil            => lastResult
             case server :: rest =>
               tryServer(server, maxAttempts, DnsError.NoServersConfigured) match
@@ -330,14 +372,34 @@ object DnsClient:
       val resolvedQuery =
         if query.id.isDefined then query
         else query.copy(id = Some(rng.nextInt(0x10000)))
-      SyncTransport
-        .send(resolvedQuery, server, timeout, config.maxUdpPayloadSize)
+      attempt(resolvedQuery, server, timeout)
         .flatMap: response =>
           if config.fallbackToTcp && server.transport == DnsTransport.Udp && response.header.truncated
           then
             val tcpServer = server.copy(transport = DnsTransport.Tcp)
-            SyncTransport.send(resolvedQuery, tcpServer, timeout, config.maxUdpPayloadSize)
+            attempt(resolvedQuery, tcpServer, timeout)
           else Right(response)
+
+    private def attempt(
+        query: DnsQuery,
+        server: DnsServer,
+        timeout: Duration
+    ): Either[DnsError, DnsResponse] =
+      val start     = System.nanoTime()
+      val remaining = deadline.fold(timeout)(end => timeout.min(Duration.ofNanos(end - start)))
+      if remaining.isNegative || remaining.isZero then
+        Left(DnsError.Timeout(remaining.max(Duration.ZERO)))
+      else
+        val result = SyncTransport.send(query, server, remaining, config.maxUdpPayloadSize)
+        config.observer.emit(
+          DnsEvent.Attempt(
+            server,
+            query.question.recordType,
+            Duration.ofNanos(System.nanoTime() - start),
+            result.map(_.effectiveRCode)
+          )
+        )
+        result
 
   final private class InMemoryDnsClient(
       records: Map[DomainName, Vector[ResourceRecord[RecordData]]]

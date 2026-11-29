@@ -344,3 +344,53 @@ class DnsClientSuite extends FunSuite:
     finally
       serverSocket.close()
       serverThread.join(2000)
+
+  test("strict system configuration distinguishes missing, unreadable and unusable files"):
+    import java.nio.file.Files
+    val directory = Files.createTempDirectory("dns-strict")
+    val path      = directory.resolve("resolv.conf")
+    val hosts     = directory.resolve("absent-hosts")
+    def load      = DnsClientConfig.fromSystemStrict(path, hosts)
+    try
+      assertEquals(load, Left(SystemDnsConfigError.Missing(path)))
+      assert(
+        DnsClientConfig
+          .fromSystemStrict(directory, hosts)
+          .left
+          .toOption
+          .exists(_.isInstanceOf[SystemDnsConfigError.Unreadable])
+      )
+      Files.writeString(path, "nameserver invalid.example\n")
+      assertEquals(load, Left(SystemDnsConfigError.NoValidNameservers(path)))
+      Files.writeString(path, "nameserver invalid.example\nnameserver ::1\noptions attempts:3\n")
+      assertEquals(load.map(c => (c.servers, c.retries)), Right((Vector(DnsServer.udp("::1")), 2)))
+    finally
+      Files.deleteIfExists(path)
+      Files.delete(directory)
+
+  test("one lookup deadline bounds retries and both address families"):
+    val socket = new DatagramSocket(0, InetAddress.getLoopbackAddress)
+    val budget = Duration.ofMillis(100)
+    val events = new scala.collection.mutable.ArrayBuffer[DnsEvent]
+    try
+      val client = DnsClient(
+        DnsClientConfig(
+          servers = Vector(DnsServer.udp("127.0.0.1", socket.getLocalPort)),
+          timeout = Duration.ofSeconds(2),
+          retries = 3,
+          lookupTimeout = Some(budget),
+          observer = event =>
+            events += event; ()
+        )
+      )
+      assertEquals(client.lookupAddresses("slow.example"), Left(DnsError.Timeout(budget)))
+      // Sync queries A first. The deadline expires before any retry or AAAA exchange.
+      assertEquals(
+        events.collect { case e: DnsEvent.Attempt => e.recordType.code }.toList,
+        List(RecordType.A.code)
+      )
+      assertEquals(
+        events.collect { case e: DnsEvent.Lookup => e.result }.toList,
+        List(Left(DnsError.Timeout(budget)))
+      )
+    finally socket.close()
