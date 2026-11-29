@@ -234,8 +234,12 @@ object DnsClient:
       for
         config    <- DnsClientConfig.fromSystem()
         transport <- ZioTransport.make
-        cache     <- DnsCache.make(config.cache)
+        cache     <- DnsCache.make(config.cache, config.observer)
       yield new LiveDnsClient(config, transport, cache)
+
+  /** Fails layer acquisition when no usable system resolver configuration is available. */
+  lazy val liveSystemStrict: Layer[SystemDnsConfigError, DnsClient] =
+    ZLayer.fromZIO(DnsClientConfig.fromSystemStrict()) >>> layer
 
   /** Layer using [[DnsClientConfig.default]] (Cloudflare + Google). */
   val default: ULayer[DnsClient] = configured(DnsClientConfig.default)
@@ -245,7 +249,7 @@ object DnsClient:
     ZLayer.scoped:
       for
         transport <- ZioTransport.make
-        cache     <- DnsCache.make(config.cache)
+        cache     <- DnsCache.make(config.cache, config.observer)
       yield new LiveDnsClient(config, transport, cache)
 
   /** Layer taking [[DnsClientConfig]] from the ZIO environment. */
@@ -254,7 +258,7 @@ object DnsClient:
       for
         config    <- ZIO.service[DnsClientConfig]
         transport <- ZioTransport.make
-        cache     <- DnsCache.make(config.cache)
+        cache     <- DnsCache.make(config.cache, config.observer)
       yield new LiveDnsClient(config, transport, cache)
 
   /** Deterministic in-memory layer for ZIO Test without any network I/O. */
@@ -288,45 +292,64 @@ object DnsClient:
       ndots = config.ndots
     )
 
+    private def withinBudget[A](effect: IO[DnsError, A]): IO[DnsError, A] =
+      config.lookupTimeout.fold(effect)(limit => effect.timeoutFail(DnsError.Timeout(limit))(limit))
+
+    private def lookup[A](effect: IO[DnsError, A]): IO[DnsError, A] =
+      val bounded = withinBudget(effect)
+      if config.observer eq DnsObserver.noop then bounded
+      else
+        bounded.either.timed.flatMap { case (elapsed, result) =>
+          ZIO.succeed(config.observer.emit(DnsEvent.Lookup(elapsed, result.map(_ => ())))) *> ZIO
+            .fromEither(result)
+        }
+
     def resolve[A <: RecordData](
         domain: DomainName,
         recordType: RecordType[A]
     ): IO[DnsError, Chunk[ResourceRecord[A]]] =
-      resolveSingleCached(domain, recordType)
+      lookup {
+        resolveSingleCached(domain, recordType)
+      }
 
     @targetName("resolveString")
     override def resolve[A <: RecordData](
         domain: String,
         recordType: RecordType[A]
     ): IO[DnsError, Chunk[ResourceRecord[A]]] =
-      ZIO
-        .fromEither(DomainName.fromString(domain))
-        .flatMap: base =>
-          // Match glibc `files dns`: consult /etc/hosts on the raw name BEFORE expanding searchDomains
-          config.hosts.lookupRecords(base, recordType) match
-            case Some(staticRecords) => ZIO.succeed(Chunk.fromIterable(staticRecords))
-            case None                =>
-              ZIO
-                .fromEither(resolvConf.candidates(domain))
-                .flatMap(resolveCandidates(base, _, recordType))
+      lookup {
+        ZIO
+          .fromEither(DomainName.fromString(domain))
+          .flatMap: base =>
+            // Match glibc `files dns`: consult /etc/hosts on the raw name BEFORE expanding searchDomains
+            config.hosts.lookupRecords(base, recordType) match
+              case Some(staticRecords) => ZIO.succeed(Chunk.fromIterable(staticRecords))
+              case None                =>
+                ZIO
+                  .fromEither(resolvConf.candidates(domain))
+                  .flatMap(resolveCandidates(base, _, recordType))
+      }
 
     override def lookupAddresses(domain: DomainName): IO[DnsError, Chunk[InetAddress]] =
-      val staticAddrs = config.hosts.lookupAddresses(domain)
-      if staticAddrs.nonEmpty then ZIO.succeed(Chunk.fromIterable(staticAddrs))
-      else lookupAddressesDnsSingle(domain)
+      lookup {
+        val staticAddrs = config.hosts.lookupAddresses(domain)
+        if staticAddrs.nonEmpty then ZIO.succeed(Chunk.fromIterable(staticAddrs))
+        else lookupAddressesDnsSingle(domain)
+      }
 
     @targetName("lookupAddressesString")
     override def lookupAddresses(domain: String): IO[DnsError, Chunk[InetAddress]] =
-      ZIO
-        .fromEither(DomainName.fromString(domain))
-        .flatMap: base =>
-          val staticAddrs = config.hosts.lookupAddresses(base)
-          if staticAddrs.nonEmpty then ZIO.succeed(Chunk.fromIterable(staticAddrs))
-          else
-            ZIO
-              .fromEither(resolvConf.candidates(domain))
-              .flatMap(lookupAddressesCandidates(base, _))
-
+      lookup {
+        ZIO
+          .fromEither(DomainName.fromString(domain))
+          .flatMap: base =>
+            val staticAddrs = config.hosts.lookupAddresses(base)
+            if staticAddrs.nonEmpty then ZIO.succeed(Chunk.fromIterable(staticAddrs))
+            else
+              ZIO
+                .fromEither(resolvConf.candidates(domain))
+                .flatMap(lookupAddressesCandidates(base, _))
+      }
     private def lookupAddressesDnsSingle(domain: DomainName): IO[DnsError, Chunk[InetAddress]] =
       mergeAddressLookups(
         resolveSingleDnsCached(domain, RecordType.A).map(_.map(_.data.address)),
@@ -406,19 +429,28 @@ object DnsClient:
       cache.getOrLoad(domain, recordType):
         val query =
           DnsQuery(domain = domain, recordType = recordType, ednsPayloadSize = ednsPayload)
-        send(query).flatMap: response =>
+        withinBudget(send(query)).flatMap: response =>
           if response.header.truncated then ZIO.fail(DnsError.TruncatedResponse(domain))
           else
             response.effectiveRCode match
               case RCode.NoError =>
-                val (_, matched, _) = response.answersFor(domain, recordType, DnsClass.IN)
-                val answers         = Chunk.fromIterable(matched)
-                if answers.nonEmpty then ZIO.succeed(DnsCache.LoadOutcome.Found(answers))
-                else ZIO.succeed(DnsCache.LoadOutcome.NoData(response.negativeTtl(DnsClass.IN)))
+                val (_, matched, aliasTtl) =
+                  response.answersWithAliasTtl(domain, recordType, DnsClass.IN)
+                val answers = Chunk.fromIterable(matched)
+                if answers.nonEmpty then ZIO.succeed(DnsCache.LoadOutcome.Found(answers, aliasTtl))
+                else
+                  ZIO.succeed(
+                    DnsCache.LoadOutcome.NoData(
+                      response.negativeTtl(DnsClass.IN).map(t => aliasTtl.fold(t)(_.min(t)))
+                    )
+                  )
               case RCode.NxDomain =>
-                val (_, _, followedCname) = response.answersFor(domain, recordType, DnsClass.IN)
+                val (_, _, aliasTtl) = response.answersWithAliasTtl(domain, recordType, DnsClass.IN)
                 ZIO.succeed(
-                  DnsCache.LoadOutcome.NxDomain(response.negativeTtl(DnsClass.IN), followedCname)
+                  DnsCache.LoadOutcome.NxDomain(
+                    response.negativeTtl(DnsClass.IN).map(t => aliasTtl.fold(t)(_.min(t))),
+                    aliasTtl.isDefined
+                  )
                 )
               case _ =>
                 ZIO.fail(
@@ -478,18 +510,33 @@ object DnsClient:
         resolvedQuery <-
           if query.id.isDefined then ZIO.succeed(query)
           else ZIO.succeed(query.copy(id = Some(rng.nextInt(0x10000))))
-        response  <- transport.send(resolvedQuery, server, timeout, config.maxUdpPayloadSize)
+        response  <- attempt(resolvedQuery, server, timeout)
         finalResp <-
           if config.fallbackToTcp && server.transport == DnsTransport.Udp && response.header.truncated
-          then
-            transport.send(
-              resolvedQuery,
-              server.copy(transport = DnsTransport.Tcp),
-              timeout,
-              config.maxUdpPayloadSize
-            )
+          then attempt(resolvedQuery, server.copy(transport = DnsTransport.Tcp), timeout)
           else ZIO.succeed(response)
       yield finalResp
+
+    private def attempt(
+        query: DnsQuery,
+        server: DnsServer,
+        timeout: Duration
+    ): IO[DnsError, DnsResponse] =
+      val io = transport.send(query, server, timeout, config.maxUdpPayloadSize)
+      if config.observer eq DnsObserver.noop then io
+      else
+        io.either.timed.flatMap { case (elapsed, result) =>
+          ZIO.succeed(
+            config.observer.emit(
+              DnsEvent.Attempt(
+                server,
+                query.question.recordType,
+                elapsed,
+                result.map(_.effectiveRCode)
+              )
+            )
+          ) *> ZIO.fromEither(result)
+        }
 
   final private class InMemoryDnsClient(
       records: Map[DomainName, Chunk[ResourceRecord[RecordData]]]

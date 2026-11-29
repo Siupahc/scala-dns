@@ -92,6 +92,12 @@ val testLayer = DnsClient.inMemory(
 )
 ```
 
+## Production configuration
+
+- Require system nameservers with `DnsClient.fromSystemStrict()` (sync) or `DnsClient.liveSystemStrict` (ZIO).
+- Set `lookupTimeout = Some(duration)` for a lookup budget across retries and search domains.
+- Set `observer` to receive lookup, transport and ZIO cache events.
+
 ## License
 
 [Apache 2.0](LICENSE)

@@ -1,6 +1,15 @@
 package ch.siupahc.dns.ziodns
 
-import ch.siupahc.dns.{DnsError, DomainName, RecordData, RecordType, ResourceRecord}
+import ch.siupahc.dns.{
+  DnsObserver,
+  DnsEvent,
+  CacheStatus,
+  DnsError,
+  DomainName,
+  RecordData,
+  RecordType,
+  ResourceRecord
+}
 import java.time.Instant
 import zio.*
 
@@ -9,6 +18,7 @@ import zio.*
   */
 final private[ziodns] class DnsCache private (
     config: CacheConfig,
+    observer: DnsObserver,
     scope: Scope,
     state: Ref[Map[DnsCache.Key, DnsCache.Entry]]
 ):
@@ -18,7 +28,10 @@ final private[ziodns] class DnsCache private (
       domain: DomainName,
       recordType: RecordType[A]
   )(load: IO[DnsError, LoadOutcome[A]]): IO[DnsError, Chunk[ResourceRecord[A]]] =
-    if !config.enabled then load.flatMap(outcomeToEffect(domain, _))
+    if !config.enabled then
+      ZIO.succeed(observer.emit(DnsEvent.Cache(CacheStatus.Disabled))) *> load.flatMap(
+        outcomeToEffect(domain, _)
+      )
     else
       val key         = Key.Typed(domain, recordType)
       val nxDomainKey = Key.DomainNx(domain)
@@ -41,11 +54,18 @@ final private[ziodns] class DnsCache private (
                     (Action.Fetch(freshP), nextMap)
           hit <- action match
             case Action.Hit(cachedHit) =>
-              ZIO.succeed(cachedHit)
+              ZIO.succeed(observer.emit(DnsEvent.Cache(CacheStatus.Hit))).as(cachedHit)
             case Action.Join(promise) =>
-              restore(promise.await)
+              ZIO.succeed(observer.emit(DnsEvent.Cache(CacheStatus.Joined))) *> restore(
+                promise.await
+              )
             case Action.Fetch(promise) =>
-              runScopedFetch(key, nxDomainKey, promise, restore(load)).forkIn(scope) *>
+              ZIO.succeed(observer.emit(DnsEvent.Cache(CacheStatus.Miss))) *> runScopedFetch(
+                key,
+                nxDomainKey,
+                promise,
+                restore(load)
+              ).forkIn(scope) *>
                 restore(promise.await)
           nowAfter <- Clock.instant
           result   <- hitToEffect[A](domain, hit, nowAfter)
@@ -59,9 +79,13 @@ final private[ziodns] class DnsCache private (
   ): UIO[Unit] = interruptibleLoad.exit.flatMap:
     case Exit.Success(outcome) =>
       val (cachedValue, ttlOpt, storeAsDomainNx) = outcome match
-        case LoadOutcome.Found(records) =>
+        case LoadOutcome.Found(records, aliasTtl) =>
           val widened = records.asInstanceOf[Chunk[ResourceRecord[RecordData]]]
-          (CachedValue.Records(widened), computePositiveTtl(records), false)
+          (
+            CachedValue.Records(widened),
+            computePositiveTtl(records).map(t => aliasTtl.fold(t)(_.min(t))).filterNot(_.isZero),
+            false
+          )
         case LoadOutcome.NoData(soaTtl) =>
           (CachedValue.NoData, computeNegativeTtl(soaTtl), false)
         case LoadOutcome.NxDomain(soaTtl, followedCname) =>
@@ -149,9 +173,9 @@ final private[ziodns] class DnsCache private (
       domain: DomainName,
       outcome: LoadOutcome[A]
   ): IO[DnsError, Chunk[ResourceRecord[A]]] = outcome match
-    case LoadOutcome.Found(records) => ZIO.succeed(records)
-    case LoadOutcome.NoData(_)      => ZIO.succeed(Chunk.empty)
-    case LoadOutcome.NxDomain(_, _) => ZIO.fail(DnsError.NxDomain(domain))
+    case LoadOutcome.Found(records, _) => ZIO.succeed(records)
+    case LoadOutcome.NoData(_)         => ZIO.succeed(Chunk.empty)
+    case LoadOutcome.NxDomain(_, _)    => ZIO.fail(DnsError.NxDomain(domain))
 
   private def hitToEffect[A <: RecordData](
       domain: DomainName,
@@ -176,7 +200,7 @@ private[ziodns] object DnsCache:
     case DomainNx(domain: DomainName)
 
   enum LoadOutcome[+A <: RecordData]:
-    case Found(records: Chunk[ResourceRecord[A]])
+    case Found(records: Chunk[ResourceRecord[A]], aliasTtl: Option[Duration])
     case NoData(soaTtl: Option[Duration])
     case NxDomain(soaTtl: Option[Duration], followedCname: Boolean)
 
@@ -196,8 +220,8 @@ private[ziodns] object DnsCache:
     case Join(promise: Promise[DnsError, CachedHit])
     case Fetch(promise: Promise[DnsError, CachedHit])
 
-  def make(config: CacheConfig): URIO[Scope, DnsCache] =
+  def make(config: CacheConfig, observer: DnsObserver): URIO[Scope, DnsCache] =
     for
       scope <- ZIO.scope
       ref   <- Ref.make(Map.empty[Key, Entry])
-    yield new DnsCache(config, scope, ref)
+    yield new DnsCache(config, observer, scope, ref)

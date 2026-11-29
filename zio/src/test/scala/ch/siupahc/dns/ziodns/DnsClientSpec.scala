@@ -209,6 +209,73 @@ object DnsClientSpec extends ZIOSpecDefault:
         )).provide(DnsClient.configured(config))
       }
     },
+    test("lookup deadline bounds a shared transport load under TestClock") {
+      withMockUdpServer((_, _, _) => ()) { port =>
+        val budget = 1.second
+        val config = DnsClientConfig(
+          servers = NonEmptyChunk(DnsServer.udp("127.0.0.1", port)),
+          timeout = 30.seconds,
+          lookupTimeout = Some(budget)
+        )
+        (for
+          fiber  <- DnsClient.lookupAddresses("slow.example").either.fork
+          _      <- TestClock.adjust(budget)
+          result <- fiber.join
+        yield assertTrue(result == Left(DnsError.Timeout(budget))))
+          .provide(DnsClient.configured(config))
+      }
+    },
+    test("alias lookup expires at the shortest CNAME TTL even with a higher minimum TTL") {
+      val count  = new AtomicInteger
+      val events = new java.util.concurrent.ConcurrentLinkedQueue[DnsEvent]()
+      withMockUdpServer { (socket, pkt, buf) =>
+        val id         = ((buf(0) & 255) << 8) | (buf(1) & 255)
+        val domainName = domain"alias.test"
+        val out        = new ByteArrayOutputStream()
+        val question   = buildAResponse(id, domainName, Array[Byte](0, 0, 0, 0)).dropRight(16)
+        question(7) = 3
+        out.write(question)
+        def writeCname(owner: DomainName, target: DomainName, ttl: Byte): Unit =
+          writeDomain(out, owner)
+          val rdata = new ByteArrayOutputStream()
+          writeDomain(rdata, target)
+          out.write(Array[Byte](0, 5, 0, 1, 0, 0, 0, ttl, 0, rdata.size.toByte))
+          out.write(rdata.toByteArray)
+        writeCname(domainName, domain"middle.test", 2)
+        writeCname(domain"middle.test", domain"target.test", 12)
+        writeDomain(out, domain"target.test")
+        out.write(
+          Array[Byte](0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, count.incrementAndGet().toByte)
+        )
+        val data = out.toByteArray
+        socket.send(new DatagramPacket(data, data.length, pkt.getAddress, pkt.getPort))
+      } { port =>
+        val config = DnsClientConfig(
+          servers = NonEmptyChunk(DnsServer.udp("127.0.0.1", port)),
+          cache = CacheConfig(minTtl = 30.seconds),
+          observer = event =>
+            events.add(event); ()
+        )
+        (for
+          first  <- DnsClient.resolveA(domain"alias.test")
+          cached <- DnsClient.resolveA(domain"alias.test")
+          _      <- TestClock.adjust(2.seconds)
+          next   <- DnsClient.resolveA(domain"alias.test")
+        yield assertTrue(
+          first.head.ttl == 2.seconds,
+          first == cached,
+          first.head.data != next.head.data,
+          count.get == 2,
+          events.contains(DnsEvent.Cache(CacheStatus.Hit)),
+          events.contains(DnsEvent.Cache(CacheStatus.Miss)),
+          events.toArray.exists {
+            case DnsEvent.Attempt(server, RecordType.A, _, Right(RCode.NoError)) =>
+              server.port == port
+            case _ => false
+          }
+        )).provide(DnsClient.configured(config))
+      }
+    },
     test("caches negative NXDOMAIN responses using SOA minimum TTL (RFC 2308)") {
       val hitCount = new AtomicInteger(0)
       withMockUdpServer { (socket, pkt, buf) =>
@@ -239,6 +306,71 @@ object DnsClientSpec extends ZIOSpecDefault:
           hitsWhileCached == 1,
           hitsAfterExpiry == 2
         )).provide(DnsClient.configured(config))
+      }
+    },
+    test("negative alias entries expire with the CNAME for both NXDOMAIN and NODATA") {
+      val requests = new AtomicInteger()
+      withMockUdpServer { (socket, packet, bytes) =>
+        requests.incrementAndGet()
+        val request      = DnsCodec.decode(bytes.take(packet.getLength)).toOption.get
+        val name         = request.questions.head.name
+        val original     = buildNxDomainWithSoa(request.header.id, name, 60)
+        val questionName = new ByteArrayOutputStream()
+        writeDomain(questionName, name)
+        val offset = 12 + questionName.size + 4
+        val target = new ByteArrayOutputStream()
+        writeDomain(target, domain"missing.test")
+        val alias = Array[Byte](
+          0xc0.toByte,
+          12,
+          0,
+          5,
+          0,
+          1,
+          0,
+          0,
+          0,
+          2,
+          0,
+          target.size.toByte
+        ) ++ target.toByteArray
+        val response = original.patch(offset, alias, 0)
+        response(7) = 1
+        if name == domain"nodata.test" then response(3) = 0x80.toByte
+        socket.send(
+          new DatagramPacket(response, response.length, packet.getAddress, packet.getPort)
+        )
+      } { port =>
+        val config      = DnsClientConfig(servers = NonEmptyChunk(DnsServer.udp("127.0.0.1", port)))
+        val resolveBoth = DnsClient
+          .resolveA(domain"nx.test")
+          .either
+          .zip(DnsClient.resolveA(domain"nodata.test").either)
+        (for
+          first  <- resolveBoth
+          cached <- resolveBoth
+          count = requests.get()
+          _     <- TestClock.adjust(2.seconds)
+          again <- resolveBoth
+        yield assertTrue(
+          first._1 == Left(DnsError.NxDomain(domain"nx.test")),
+          first._2 == Right(Chunk.empty),
+          first == cached,
+          first == again,
+          count == 2,
+          requests.get() == 4
+        )).provide(DnsClient.configured(config))
+      }
+    },
+    test("strict configuration on ZIO reports the missing resolver file in its error channel") {
+      ZIO.acquireReleaseWith(
+        ZIO.attemptBlocking(java.nio.file.Files.createTempDirectory("dns-strict-zio"))
+      )(dir => ZIO.attemptBlocking(java.nio.file.Files.delete(dir)).orDie) { dir =>
+        val path = dir.resolve("resolv.conf")
+        DnsClientConfig
+          .fromSystemStrict(path, dir.resolve("hosts"))
+          .either
+          .map(result => assertTrue(result == Left(SystemDnsConfigError.Missing(path))))
       }
     },
     test("single-flight deduplicates 50 concurrent fibers and survives leader interruption") {
@@ -315,9 +447,16 @@ object DnsClientSpec extends ZIOSpecDefault:
             finally conn.close()
           }(ZIO.succeed(tcpServer.close())).ignore
 
-          val config = DnsClientConfig(
+          val attempts = new java.util.concurrent.ConcurrentLinkedQueue[DnsTransport]()
+          val config   = DnsClientConfig(
             servers = NonEmptyChunk(DnsServer.udp("127.0.0.1", port)),
             timeout = 2.seconds,
+            observer = {
+              case DnsEvent.Attempt(server, RecordType.A, _, Right(RCode.NoError)) =>
+                attempts.add(server.transport)
+                throw new IllegalStateException("metrics unavailable")
+              case _ => ()
+            },
             cache = CacheConfig.disabled
           )
 
@@ -326,7 +465,10 @@ object DnsClientSpec extends ZIOSpecDefault:
             tcpF <- tcpFiberEff.fork
             res  <- DnsClient.resolveA(domain"example.com").provide(DnsClient.configured(config))
             _    <- udpF.interrupt *> tcpF.interrupt
-          yield assertTrue(res.map(_.data.address.getHostAddress) == Chunk("8.8.8.8"))
+          yield assertTrue(
+            attempts.toArray.toList == List(DnsTransport.Udp, DnsTransport.Tcp),
+            res.map(_.data.address.getHostAddress) == Chunk("8.8.8.8")
+          )
       }
     }
   )
